@@ -1,10 +1,16 @@
-# Serial foreground subagents for a single local model
+# Serial foreground subagents in the Codex VS Code extension
 
 Implementation plan for a fresh fork of [openai/codex](https://github.com/openai/codex). Source inspected at [fb14bc4c0c2b](https://github.com/openai/codex/commit/fb14bc4c0c2b1efced20db43222b42a312b6ad16). This document proposes a change. The new setting below does not exist in that revision.
 
+## Required user workflow
+
+The user works exclusively in the **official Codex extension for VS Code** with a single local model. They open VS Code, start a local conversation in the Codex panel, request a task, monitor delegated work, respond to any approval prompts, stop work if needed and read the combined answer there. The feature must still work after quitting and reopening VS Code.
+
+The implementing agent owns builds, configuration and diagnostics. The user must never need to run Codex in a terminal, start an app-server manually, keep a shell open or switch to a terminal for approvals. A command-line executable may be used internally by the extension. A successful terminal or app-server test alone does not meet the acceptance criteria.
+
 ## Handoff to the implementing agent
 
-Start from the fork branch containing this file. Read the applicable repository instructions, compare HEAD to the inspected revision, and trace both native spawn handlers before editing. Keep the existing CLI and app-server as the integration points. Deliver the behavior in opt-in, independently testable commits. Keep default scheduling and permission behavior unchanged. Use a disposable Codex home, fake Responses endpoints and a scratch workspace for development.
+Start from the fork branch containing this file. Read the applicable repository instructions, compare HEAD to the inspected revision, and trace both native spawn handlers before editing. Implement scheduling in the native backend reached by the extension through the app-server. Verify that route before investing in scheduler changes. Deliver the behavior in opt-in, independently testable commits. Keep default scheduling and permission behavior unchanged. Use a disposable Codex home, fake Responses endpoints and a scratch workspace for development.
 
 **Target experience.** The parent emits ten ordinary spawn calls in one model response. Codex accepts the valid calls, runs one whole child task at a time in the original order, then resumes the parent with all ten outcomes. A tool call, intermediate message or permission wait does not finish a child. The user never needs to resubmit the nine waiting calls or prompt the parent to wait.
 
@@ -36,11 +42,18 @@ Paths are relative to `codex-rs/`. These are starting points for tracing the act
 | Inference | `core/src/client.rs`, `core/src/session/mod.rs` | Follow streaming HTTP, WebSocket, prewarm, summarization and separate auxiliary clients to the actual request boundary. |
 | Approval review | `core/src/guardian/reviewer_config.rs`, `ext/guardian-reviewer/src/model.rs` | Trace `resolve_review_model`, explicit Guardian inference, catalog preference and parent fallback. Confirm the actual transport route for each active review path. |
 
+## First verify that the extension can run the fork
+
+1. Record the target OS, architecture, VS Code version, installed Codex extension version and whether the extension host runs locally or remotely. Start with an isolated VS Code profile, a disposable Codex home, a test workspace and a mock local provider. Verify the extension host actually uses the intended home and provider. A profile alone does not establish isolation.
+2. Build the fork's executable for that host. The [official IDE settings reference](https://learn.chatgpt.com/docs/ide/settings) describes `chatgpt.cliExecutable` as a development override that can break extension features. Check it against the installed version. Set an absolute path in the test profile's user settings, never in repository settings. Preserve the original value or its absence. Leave bundled files and normal credentials untouched.
+3. Reload VS Code and start a conversation from the Codex panel. Verify the actual launched executable and build identity, the app-server handshake and a matching request at the mock endpoint. Test basic tool use, approval and Stop before changing scheduling. A saved setting or an independently started backend is insufficient evidence.
+4. If the extension ignores the override or cannot communicate with the fork, diagnose version and protocol compatibility first. Report any unresolved blocker explicitly. Keep a terminal-only demonstration classified as partial progress.
+
 ## Milestone 1 — Specify and enable the mode
 
 Write a failing integration test first. Use a mocked parent response containing three native spawn calls with distinct IDs. Block A on a controllable latch and prove there is no request from B, C or the parent. Repeat at B and C. Run the same scenario against V1 and the V2 runtime. Trace any V3 paths using that runtime and test them or declare them unsupported with a clear error.
 
-Add one proposed user setting alongside the existing agent configuration. Keep provider configuration in the existing trusted user profile. For a test with a verified local Responses-compatible endpoint, the intended agent section is
+Add one proposed setting to the existing agent configuration. Have the implementing agent configure it in the Codex home used by the extension. Document how to inspect or change it from VS Code’s editor. Keep provider configuration in the existing trusted user profile. For a test with a verified local Responses-compatible endpoint, the intended agent section is
 
 ~~~toml
 [agents]
@@ -99,7 +112,7 @@ The batch owns a child task across tool calls. A separate shared permit covers o
 1. Use a cancellation-aware, fair gate shared across clients and sessions in the process. Scope it to the physical inference service, including aliases and different model names served by the same device. For a one-server deployment a single shared permit is enough. Do not create a new semaphore per thread or cloned model client.
 2. Acquire immediately before sending a generation request. Transfer permit ownership to the stream reader. Returning a stream handle, receiving a tool item or reading the first token is too early to release. Release on terminal completion and transport cleanup, before waiting for a tool, a child, a human or retry backoff. Prove no admission path waits on its own permit.
 3. Audit HTTP streaming, WebSocket generation, retries, speculative requests, compaction, memory summaries, review, startup work and other model callers. Defer unnecessary background work. Route required work through the same gate or explicitly disable unsupported features in this mode. Avoid recursive acquisition in layered clients.
-4. Cover separate app-server processes, CLI sessions and VS Code windows. Verify a one-generation server queue or use a shared local broker for cross-process exclusion. If the endpoint simply rejects a second request, queue before sending it. An OS lease can coordinate participating processes but cannot prove that an abandoned server generation has ended. Confirm abort or idle state before retries. State the guarantee for unrelated clients honestly.
+4. Cover separate app-server processes launched by two VS Code windows sharing the same local endpoint. Verify a one-generation server queue or use a shared local broker for cross-process exclusion. If the endpoint simply rejects a second request, queue before sending it. An OS lease can coordinate participating processes but cannot prove that an abandoned server generation has ended. Confirm abort or idle state before retries. State the guarantee for unrelated clients honestly.
 5. Add sanitized counters for pending tasks, running worker, approval wait, request start/end and peak active generations. Keep raw prompts, authorization headers, file contents and command output out of diagnostics. Distinguish client attempts from generations actually started on the server.
 
 ### Local Guardian integration
@@ -127,7 +140,9 @@ Use deterministic fake Responses streams, latches and bounded timeouts. Capture 
 | Two independent processes, aliases, retries and disconnects | Peak server generation count is one. Report overlapping attempts separately so a server queue cannot hide a client bug. |
 | Default settings and existing limit of one | Existing behavior is preserved without the new opt-in. Exercise ordinary parallel tools, capacity errors and resume. |
 
-From the repository root run `just write-config-schema` after type changes and inspect the diff. Use `just write-app-server-schema` only if protocol types change. Prefer existing activity events for progress. From `codex-rs/` run the applicable tests, starting with the following suggested commands. Name new unit tests with a `serial_local` prefix and verify each filter actually selects tests.
+### Developer checks for the implementing agent
+
+These commands are for building and testing the backend. They are not user setup steps. From the repository root run `just write-config-schema` after type changes and inspect the diff. Use `just write-app-server-schema` only if protocol types change. Prefer existing activity events for progress. From `codex-rs/` run the applicable tests, starting with the following suggested commands. Name new unit tests with a `serial_local` prefix and verify each filter actually selects tests.
 
 ~~~sh
 cargo test -p codex-core --lib serial_local
@@ -140,12 +155,21 @@ cargo build -p codex-cli --bin codex
 
 Also run the new integration tests through their registered Cargo test target, affected app-server tests and repository formatting checks. Record exact commands, skipped tests, failures and platform limitations. Keep tests independent of local credentials. No tests are claimed by this plan.
 
-## VS Code acceptance and rollback
+## Required acceptance in the official VS Code panel
 
-1. Use a development CLI built from the same fork commit as the app-server. Start with a disposable user profile, separate `CODEX_HOME`, isolated workspace and mock endpoints. Confirm normal direct CLI and app-server startup before testing the extension.
-2. Check the installed Codex extension's support for the development `chatgpt.cliExecutable` override. Point it to the absolute path of the custom executable in the isolated profile, restart the extension host and verify the actual process path and app-server handshake. If the installed extension cannot use the build, report the compatibility gap. Do not overwrite the bundled binary.
-3. Confirm queue progress and stop controls through the panel. Use native activity events when possible. Show queued requests without fabricating thread IDs. Test an approval while a child is running. Verify that one panel turn and one separate CLI process sharing the endpoint cannot overlap generations.
-4. For an authorized local-model smoke test, place three distinct marker files in a throwaway workspace. Ask the parent to issue three native spawn calls in one response, each reading one file, then report all three markers. Inspect the history to verify that one response really contained three calls. Three separate single-spawn responses do not exercise batch admission. If the adapter cannot express multiple calls, document it and consider a separate array-valued tool using the same scheduler.
-5. Restore the previous profile and executable selection, stop the development backend and verify normal startup. Keep the stable installation and user credentials unchanged.
+Run these scenarios through the installed extension. Record which provider was used for each test. Use mock endpoints for deterministic scheduling tests and a separate authorized local-model run for real inference.
 
-**Handback.** Provide reviewable commits for configuration and tests, the queue and completion barrier, shared inference and reviewer routing, then integration and documentation. Include a sanitized event timeline, the observed client and server peaks, target OS and extension version, and a clear distinction between mocked, real-model and actual VS Code coverage. Keep the feature opt-in until both the full-batch barrier and the one-generation limit have been demonstrated.
+| Panel scenario | Evidence required |
+| --- | --- |
+| Launch and restart | Open VS Code normally with the configured profile and send a message. Quit completely, reopen and repeat. Both sessions use the fork and local provider without a manually launched process. |
+| Batch and results | Submit one request that causes the mock to emit three spawns in a single response, then repeat with ten. Observe progress and a combined final answer in the panel. Correlate with backend events showing ordered whole-task execution and no early parent inference. |
+| Progress and interruption | Show pending, active and finished work through compatible native activity events or readable progress messages. Avoid invented thread IDs. Press Stop during worker B and confirm C never starts. A fresh panel turn must still work. |
+| Approval | Exercise both a manual panel approval and an eligible local Guardian decision. Test denial too. No prompt may require a terminal. The next child stays queued until the current one finishes. |
+| Two windows | Start overlapping tasks in two VS Code windows against the same model. Verify the actual backend process topology and peak server concurrency of one. If both share a backend, repeat with two isolated extension hosts to cover independent processes. |
+| Real local model | In a scratch workspace, ask three agents to read distinct marker files and return their markers. Verify the parent actually emitted multiple native calls in one response. Separate single-spawn responses do not demonstrate batch admission. If the adapter cannot emit multiple calls, document that limit and evaluate an array-valued tool backed by the same scheduler. |
+
+### Delivery and rollback
+
+Provide a short VS Code guide covering how to open the configured profile, verify the active backend and local model, use the panel, identify progress, handle approvals and stop a batch. Include instructions to restore the previous executable setting or remove the override, restore the previous agent configuration, reload the window and verify normal bundled behavior. Test that rollback in the disposable profile. Keep development builds separate from the stable installation and flag the need to recheck compatibility after extension updates.
+
+**Handback.** Provide reviewable commits, the tested backend revision, OS and extension versions, sanitized event timeline and observed concurrency peaks. Distinguish backend tests, panel tests with mock inference and panel tests with the real local model. Mark any missing panel evidence as unverified. Completion requires a working extension-only workflow, the full-batch barrier and the single-generation limit.
