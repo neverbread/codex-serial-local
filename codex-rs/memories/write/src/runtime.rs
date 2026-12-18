@@ -348,6 +348,13 @@ impl MemoryStartupContext {
             config.http_client_factory(),
             config.workspace_routing_context(),
             Vec::new(),
+        )
+        // Gate G9: this detached-memory client is a second `ModelClient` on the same
+        // provider, so it has to consult the same process-wide one-generation gate as the
+        // thread it writes for. Its stage-one request streams from `client_session.stream`.
+        .with_serial_generation_gate(
+            config.subagent_execution_mode
+                == codex_config::config_toml::SubagentExecutionMode::SerialLocal,
         );
 
         let mut client_session = model_client.new_session();

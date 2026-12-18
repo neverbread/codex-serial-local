@@ -143,6 +143,9 @@ use crate::responses_metadata::CLIENT_SESSION_VIRTUAL_HEADER;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_metadata::subagent_header_value;
+use crate::serial_generation::GenerationAdmission;
+use crate::serial_generation::GenerationClass;
+use crate::serial_generation::GenerationPermit;
 use crate::session::turn_context::TurnContext;
 use crate::util::emit_feedback_auth_recovery_tags;
 use codex_feedback::FeedbackRequestTags;
@@ -389,6 +392,10 @@ pub struct ModelClient {
     // Resolved once when the session is created, like other session feature flags.
     api_key_cyber_access_programs: cyber_access_program::ApiKeyCyberAccessPrograms,
     required_cyber_access_programs: Option<Arc<cyber_access_program::RequiredCyberAccessPrograms>>,
+    /// Whether this client consults the process-wide serial-generation gate for its
+    /// provider (`agents.subagent_execution_mode = "serial_local"`). Session-scoped like the
+    /// other flags resolved at construction; the gate itself is not per client.
+    serial_generation: bool,
 }
 
 /// A turn-scoped streaming session created from a [`ModelClient`].
@@ -761,6 +768,7 @@ impl ModelClient {
             api_key_cyber_access_programs:
                 cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
             required_cyber_access_programs: None,
+            serial_generation: false,
         }
     }
 
@@ -786,6 +794,51 @@ impl ModelClient {
     pub(crate) fn with_restored_history(mut self, restored_history: bool) -> Self {
         self.restored_history = restored_history;
         self
+    }
+
+    /// Turns the one-generation-per-service gate on for this client. Set from
+    /// `Config::subagent_execution_mode`; the gate it consults is process-wide and keyed by
+    /// the resolved endpoint, so a child session that builds its own client shares it.
+    /// Note: public because `memories/write` builds its own `ModelClient` for detached
+    /// memory work and must mark it gated too; a client that skips the gate is a hole in
+    /// the one-generation guarantee.
+    pub fn with_serial_generation_gate(mut self, enabled: bool) -> Self {
+        self.serial_generation = enabled;
+        self
+    }
+
+    /// Admits one model generation on the physical inference service behind `base_url`.
+    ///
+    /// [`GenerationAdmission::Send`] means "send it": the permit is `None` in native mode,
+    /// where no gate is consulted at all, and `Some` in serial mode.
+    /// [`GenerationAdmission::Deferred`] is only ever returned for
+    /// [`GenerationClass::Speculative`] and means the service is already generating, so this
+    /// request must be skipped. The permit must be moved to whatever owns the transport
+    /// reader, so the release point is the transport ending.
+    ///
+    /// No cancellation token is passed: the turn wraps the whole stream request in
+    /// `or_cancel(&cancellation_token)` (`session/turn.rs`), so abandoning the request drops
+    /// this future, which is the cancellation path the gate is built for. The token parameter
+    /// is for callers that hold one at the acquire site.
+    pub(crate) async fn admit_generation(
+        &self,
+        base_url: &str,
+        class: GenerationClass,
+        purpose: &'static str,
+    ) -> std::result::Result<GenerationAdmission, CodexErr> {
+        if !self.serial_generation {
+            return Ok(GenerationAdmission::Send(/*permit*/ None));
+        }
+        // Gate G11: attribute a generation to the serial batch that owns this session, so the
+        // batch's counters show its own requests (attempt, generation started, request end) rather
+        // than only the service total. `None` for a session running no batch, which is every
+        // session outside serial local mode.
+        let batch = (class == GenerationClass::Generation)
+            .then(|| crate::session::serial_batch::counters_for_thread(self.state.thread_id))
+            .flatten();
+        crate::serial_generation::generation_gate(base_url)
+            .acquire(class, purpose, /*cancel*/ None, batch)
+            .await
     }
 
     pub(crate) fn with_session_context(
@@ -1194,6 +1247,7 @@ impl ModelClient {
         let client_setup = self
             .current_client_setup(ClientRouting::ConfiguredProvider)
             .await?;
+        let service_base_url = client_setup.api_provider.base_url.clone();
         let transport = client_setup.http_transport(MEMORIES_SUMMARIZE_ENDPOINT)?;
         let request_telemetry = Self::build_request_telemetry(
             session_telemetry,
@@ -1223,6 +1277,21 @@ impl ModelClient {
                 }),
         };
 
+        // `/memories/trace_summarize` runs a model on the same service, so it holds that
+        // service's one generation for the duration of the call. There is no reader task to
+        // hand the permit to: this is a unary request, so the permit ends with the call.
+        let _generation = match self
+            .admit_generation(
+                &service_base_url,
+                GenerationClass::Generation,
+                "memories_summarize",
+            )
+            .await?
+        {
+            GenerationAdmission::Send(generation) => generation,
+            // Unreachable by class: this call always starts a decode.
+            GenerationAdmission::Deferred => None,
+        };
         client
             .summarize_input(&payload, self.build_subagent_headers())
             .await
@@ -2446,6 +2515,24 @@ impl ResponsesHttpExecutor<'_> {
                 }
                 request.input = input;
             }
+            // Gate G9: the permit is taken immediately before the request goes out, inside
+            // the retried body, so every attempt (including an unauthorized retry) re-enters
+            // the gate rather than reusing one admission.
+            let service_base_url = client_setup.api_provider.base_url.clone();
+            let generation = match self
+                .client
+                .admit_generation(
+                    &service_base_url,
+                    GenerationClass::Generation,
+                    "responses_http",
+                )
+                .await?
+            {
+                GenerationAdmission::Send(generation) => generation,
+                // Unreachable by class: this request always starts a decode. Kept explicit so
+                // a future speculative caller cannot silently inherit the HTTP path.
+                GenerationAdmission::Deferred => None,
+            };
             let client = ApiResponsesClient::new(
                 transport,
                 with_default_stream_exclusions(client_setup.api_provider),
@@ -2481,6 +2568,7 @@ impl ResponsesHttpExecutor<'_> {
                         interceptors,
                         continuation: None,
                         http_completed,
+                        generation,
                     });
                 }
                 Err(ApiError::Transport(unauthorized_transport))
@@ -2490,6 +2578,9 @@ impl ResponsesHttpExecutor<'_> {
                         .provider
                         .is_recoverable_auth_error(&unauthorized_transport) =>
                 {
+                    // Release before anything that can wait: credential recovery and the
+                    // retry backoff must not sit on a permit.
+                    drop(generation);
                     let response_debug_context =
                         extract_response_debug_context(&unauthorized_transport);
                     inference_trace_attempt.record_failed(
@@ -2620,6 +2711,9 @@ impl ModelClientSession {
                 &request.model,
                 request.service_tier.as_deref(),
             );
+            // Captured before `api_provider` moves into the connect parameters: the gate is
+            // keyed by the endpoint this request will actually dial.
+            let service_base_url = client_setup.api_provider.base_url.clone();
             let request_session_telemetry = if warmup {
                 // `generate=false` prewarm is connection setup, not an inference request.
                 // Keep its initial snapshot even if the caller supplied turn metadata.
@@ -2864,6 +2958,31 @@ impl ModelClientSession {
                 result_body_destination.as_ref(),
                 payload.input,
             );
+            // A `generate=false` warmup starts no decode, so it never queues: when the
+            // service is busy the warmup is skipped and the first real turn pays the connect.
+            let generation = match self
+                .client
+                .admit_generation(
+                    &service_base_url,
+                    if warmup {
+                        GenerationClass::Speculative
+                    } else {
+                        GenerationClass::Generation
+                    },
+                    if warmup {
+                        "websocket_warmup"
+                    } else {
+                        "responses_websocket"
+                    },
+                )
+                .await?
+            {
+                GenerationAdmission::Send(generation) => generation,
+                // The service is already generating: skip the warmup. The caller takes the
+                // HTTP route, so the first real turn pays the connect instead of the warmup
+                // parking in front of it.
+                GenerationAdmission::Deferred => return Ok(WebsocketStreamOutcome::FallbackToHttp),
+            };
             let stream_result = websocket_connection
                 .stream_request_with_observer(
                     ws_request,
@@ -2925,6 +3044,7 @@ impl ModelClientSession {
                 interceptors,
                 continuation: Some(last_response_tx),
                 http_completed: None,
+                generation,
             };
             self.websocket_session.last_response_rx = Some(last_response_rx);
             return Ok(WebsocketStreamOutcome::Stream(Box::new(stream)));
@@ -3312,6 +3432,10 @@ pub(crate) struct OpenedModelResponse {
     interceptors: Vec<Box<dyn codex_extension_api::ModelResponseInterceptor>>,
     continuation: Option<oneshot::Sender<LastResponse>>,
     http_completed: Option<oneshot::Sender<()>>,
+    /// The serial-generation permit for this attempt, if its service is gated. It is moved
+    /// into the mapper task, which is what releases it; releasing here instead would mean
+    /// releasing when a caller dropped the handle rather than when the transport ended.
+    generation: Option<GenerationPermit>,
 }
 
 impl OpenedModelResponse {
@@ -3370,6 +3494,7 @@ impl OpenedModelResponse {
             &self.client,
             self.continuation,
             delivery,
+            self.generation,
         );
         stream.interrupt = interrupt;
         stream.routing_affinity = routing_affinity;
@@ -3385,6 +3510,7 @@ fn map_response_events<S>(
     client: &ModelClientState,
     mut last_response_tx: Option<oneshot::Sender<LastResponse>>,
     mut delivery: ResponseDelivery,
+    generation: Option<GenerationPermit>,
 ) -> SamplingStream
 where
     S: futures::Stream<Item = std::result::Result<ResponseEvent, ApiError>>
@@ -3401,6 +3527,14 @@ where
     let request_id = upstream_request_id.clone();
 
     tokio::spawn(async move {
+        // The permit's owner is this task, so the service's generation ends exactly where the
+        // transport does: the terminal event or error arm, EOF, or the `consumer_dropped`
+        // arm below. Returning a handle, the first token or a tool item releases nothing.
+        let generation = generation;
+        // Gate G11: the first event that came off the wire is the proof the service started a
+        // decode. It is counted apart from the attempt itself, which was counted at admission, so
+        // an attempt that never got a first event stays visible as an attempt only.
+        let mut generation_started = false;
         let mut logged_error = false;
         let collect_output_items =
             last_response_tx.is_some() || inference_trace_attempt.needs_output_items();
@@ -3428,6 +3562,12 @@ where
             let Some(event) = event else {
                 break;
             };
+            if !generation_started {
+                generation_started = true;
+                if let Some(generation) = generation.as_ref() {
+                    generation.note_generation_started();
+                }
+            }
             let overflow = delivery.would_overflow(&event);
             let event = if overflow {
                 Err(ApiError::Stream(
