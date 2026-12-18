@@ -1,0 +1,280 @@
+# Gate ledger for the serial-subagent plan
+
+Supervisor's working breakdown of `SERIAL_SUBAGENT_PLAN.md`. The plan's five
+milestones are the right scope but the wrong decomposition: two of them are
+ordered against their real dependencies, the load-bearing primitive is missing
+from the plan entirely, and four gates the plan assumes are true are not true
+yet. This file is the plan of record for execution order and exit criteria.
+
+Evidence for every claim below: `docs/SERIAL_SUBAGENT_TRACE.md`.
+
+## Verdict: yes, more gates
+
+Added (absent from the plan):
+
+1. **G0 build capability** — the plan's development checks assume `cargo`, `just`
+   and `bazel` exist. On this machine there is no Rust toolchain at all, no
+   `just`, no `bazel`, no `pnpm`. VS Build Tools 2022 with MSVC 14.41 is present,
+   so a native build is possible, but nothing has ever been compiled here
+   (`codex-rs/target/` does not exist). Every "write a failing test first" step
+   in the plan is unverifiable until this gate passes.
+2. **G2 packaged-binary spike** — the plan's "first verify the extension can run
+   the fork" is not sufficient as written. The extension always launches the
+   override with `features.windows_sandbox_service=true`, and the fork's
+   helper-materialization is designed to fail rather than search PATH when
+   packaged helpers are missing. A bare `target/debug/codex.exe` will not work.
+   The override needs a staged package layout (helper binaries +
+   `codex-package.json` + `codex-path/rg.exe`) built around the fork binary with
+   `--entrypoint-bin`. This is the single highest-risk gate: if it fails, the
+   extension-only acceptance contract is unreachable and scheduler work is waste.
+3. **G3 join primitive** — the plan's Milestone 2 step 5 says "await a terminal
+   child outcome" as if the await exists. It does not. There is no race-free
+   whole-task-end signal, "whole task" is not a modeled state, and the child's
+   answer text is destroyed by shutdown. The plan puts this in Milestone 3, after
+   the drain loop that needs it. It is a prerequisite, not a follow-up.
+4. **G5 worker release** — at capacity one, a completed V1 child does **not**
+   release its registry slot; only shutdown/close does. So the drain loop cannot
+   start worker two until release is explicit. The plan asks for exactly this
+   behavior ("a new worker at capacity one must start without polling or relying
+   on the parent to close its predecessor") but files it under recovery, where it
+   reads as later work.
+
+Re-sequenced:
+
+- **M3's join and release come before M2's drain loop**, not after. M1 (config)
+  and M2's deferral half are independent of both, so they go first.
+- **M4's inference permit is split in two**: the in-process gate can be built
+  and tested here; cross-process exclusion (two VS Code windows, two app-server
+  processes) needs either a server-side queue or a shared local broker and
+  cannot be honestly verified without a real local model. It is its own gate with
+  its own evidence class.
+
+Hard forks the plan leaves open, which must be decided before M2 code:
+
+- **F1 where the join lives.** `spawn_agent` takes the exclusive tool-dispatch
+  write lock and holds it across dispatch. Awaiting a child inside the spawn
+  handler therefore blocks every sibling tool call in the same step, which
+  contradicts the plan's own "never hold a global tool lock across the join".
+  Either the join moves up to the turn-level barrier, or the multi-agent
+  handlers opt into `supports_parallel_tool_calls` and the barrier carries the
+  serialization instead. Decide with a probe test, not in the abstract.
+- **F2 which key names the mode.** `execution_mode` collides with the flattened
+  role map: an existing role literally named `execution_mode` becomes a hard
+  deserialization error. Pick a non-colliding key now; renaming after release is
+  a compatibility problem.
+
+## Gates
+
+## Decisions taken
+
+- **F1: the join lives at the turn level, not in the spawn handler.** Defer
+  construction of the tool future at `core/src/stream_events_utils.rs:397-428`
+  and drain sequentially around the existing barrier at
+  `core/src/session/turn.rs:4405-4423`, which already sits after `drop(stream)`
+  at `:4391` — the point where the parent's inference permit is free. Rationale:
+  thread creation and slot admission happen *inside* the handler body that
+  `parallel.rs:325` eagerly spawns, so only stopping construction stops N
+  children from existing, and `agent/host/admission.rs:18` errors on a full
+  house rather than waiting. Opting the handlers into
+  `supports_parallel_tool_calls` instead makes call 2 hit
+  `residency.rs:333-336` / `registry.rs:109` immediately; keeping the write
+  guard and awaiting inside parks every later reader behind a join with no
+  deadline and pins residency so the next spawn gets `Busy`
+  (`residency.rs:54-56`).
+  Consequences accepted: the arrival-time admission decisions in the `dispatch`
+  closure must be re-evaluated at drain time, deferred entries leave
+  `in_flight` so the `stopping_tools` branch (`turn.rs:3675-3678`) no longer
+  sees them, and three exits need guard-ing — `turn.rs:4231` (budget resample),
+  `:3929` (early break with a recorded call and no output), `:3886-3890`
+  (mailbox drain pre-cancels the per-call token).
+- **The setting key is `agents.subagent_execution_mode`**, values `"native"`
+  (default) and `"serial_local"`. The plan's `execution_mode` is rejected: it
+  collides with the flattened role map and turns an existing role of that name
+  into a hard parse error.
+- **Runtime coverage.** `models-manager/models.json` pins `multi_agent_version`
+  per model slug: 12 entries `v2`, 2 `v1`, 1 `null`, and
+  `Config::multi_agent_version_for_model` honors that per-slug pin **even when
+  `Feature::MultiAgentV2` is off**, so the model choice — not only the feature
+  flag — decides the runtime. A model unknown to that file (which is what a
+  custom local provider is) falls back to features, where `Feature::Collab`
+  defaults on, so **the real local-model panel run is expected to take the V1
+  path**. Tests must force the runtime explicitly
+  (`.with_model_info_override(slug, |m| m.multi_agent_version = Some(..))`, the
+  recipe in `multi_agent_v1_ownership_tests.rs`) rather than trusting the flag.
+- **Capacity arithmetic differs per runtime.** In V2 the configured number is
+  root-inclusive: `agents.max_concurrent_threads_per_session = 1` resolves to
+  `1 + 1 = 2` and then subtracts one for the root, giving effective 1, while
+  `features.multi_agent_v2.max_concurrent_threads_per_session = 1` gives
+  effective **0** and the first spawn fails. And for V2-resident spawns
+  `reserve_spawn_slot(None)` is unbounded (`agent/control/spawn.rs:728-732`) —
+  V2 binds on residency plus execution, not `total_count`, and residency
+  auto-evicts an idle completed child at the next spawn, so "second spawn
+  succeeds" is a weak V2 assertion. The V1 registry slot is the hard one.
+
+## Gates
+
+| # | Gate | Exit criterion | Mode |
+| --- | --- | --- | --- |
+| G0 | Toolchain and cold build | **passed**: rustup 1.99.1 (minimal profile + clippy/rust-src/rustfmt) at `%USERPROFILE%\.cargo\bin`, not on PATH; `cargo build -p codex-cli --bin codex` finished in **19m49s** cold, `target/debug/codex.exe` = 419 MB, `target/` = 22.2 GB; `just`, `bazel` and `pnpm` remain absent, so justfile recipes are run as their underlying cargo commands | done |
+| G8 | Mode switch | **passed**, amendment closed (`config/mod.rs:3542-3570` rejects an explicit `features.multi_agent_v2.max_concurrent_threads_per_session <= 1` under serial_local, naming the root-inclusive rule and the resulting zero worker slots; `agents.* = 1` stays valid): an explicit `features.multi_agent_v2.max_concurrent_threads_per_session = 1` is accepted by the validator but resolves to effective V2 capacity 0, so the mode would be unusable on that spelling; must be rejected (or the arithmetic normalized) with a message naming the root-inclusive rule. Otherwise: `agents.subagent_execution_mode` (`"native"` default / `"serial_local"`) on `AgentsToml` (`config/src/config_toml.rs:831`, enum `:846-856`), resolved to `Config` (`core/src/config/mod.rs:1048`, `:4498-4508`), conflicting explicit limits rejected (`:3535`, `:3549`), `core/config.schema.json` regenerated, 10 new tests (`cargo test -p codex-core --lib serial_local` -> 7 run, `codex-config` -> 3 run), `config_schema_matches_fixture` green, whole `codex-config` crate 552 passed, `config::` 571 passed, `agent::control` 105 passed with `RUST_MIN_STACK` | done |
+| G1 | Route verification | done — `SERIAL_SUBAGENT_TRACE.md`, cited at HEAD | done |
+| G2 | Extension loads the fork | fork `codex.exe` in a staged package layout, `chatgpt.cliExecutable` set in a disposable profile with a disposable `CODEX_HOME`; panel conversation produces a request at a mock local endpoint; approval and Stop work; nothing launched by hand | spike |
+| G3 | Join primitive | **passed**: `core/src/agent/control/join.rs` — `join_agent(thread_id, &CancellationToken) -> JoinOutcome` (`:138`) with `Completed{answer}` / `Errored` / `Interrupted` / `Shutdown` / `NotFound` / `Uncertain`, subscription-driven on `subscribe_thread_status`, no pin and no registry/mailbox guard across an await; answer captured before teardown. Amended after review: the original 2s park window force-terminated live children, now it waits causally for the child's own turn to unwind with `TURN_UNWIND_BOUND = 2 × MAX_YIELD_TIME_MS = 60s` (`join.rs:41-55`), returns `Uncertain` on breach **without** terminating, and tears a live child down only on caller cancellation (10s) | done |
+| G4 | Worker release | **passed**: `release_worker_capacity` (`join.rs:229`) uses `shutdown_live_thread` (`legacy.rs:17-66`), which frees the V1 registration, V2 residency (`thread_manager/registry.rs:69`) and the execution guard **without** writing `ThreadSpawnEdgeStatus::Closed`, so workers stay resumable; `close_agent` stays the explicit close. No counter touched. Negative control test proves an unreleased completed V1 worker does hold capacity 1 | done |
+| G9 | In-process generation permit | **passed**: `core/src/serial_generation.rs` — one cancellation-aware, fair `tokio` semaphore per **resolved endpoint** (`SERVICE_PERMITS = 1` `:93`; `service_key` `:382` folds `ws`→`http`/`wss`→`https`, lowercases the host, drops default port, userinfo, query and fragment), held in a process-wide `OnceLock<Mutex<HashMap<..>>>` registry (`:412`, `generation_gate` `:420`) instead of `model-provider/src/shared_state.rs:45 process_shared_state()` (credential-keyed, `Weak`-GC'd, `pub(crate)`, wrong lifetime for a mutex), so child sessions and the detached memories client that build their own `ModelClient` (`session/session.rs:2098`, `memories/write/src/runtime.rs:355`) reach the same gate. Acquired inside the retried body at both wire sites: HTTP `client.rs:2517` (re-entered per attempt, `drop(generation)` `:2572` before auth recovery and backoff), websocket `client.rs:2958`; unary `summarize_memories` `:1277`. Permit ownership **moves** into the mapper task (`OpenedModelResponse.generation` `:3431` → `map_response_events` `:3506` → `let _generation = generation` `:3526`), so release is the terminal/error arm, EOF or `consumer_dropped` `:3541` — handle return, first token and tool item release nothing. Deadlock policy is structural, not a run-time self-wait check (tokio task ids exist only under `tokio_unstable`, and any scope proxy false-positives on legitimate retries): `Generation` admissions queue FIFO and are cancellable, `Speculative` (websocket `generate=false` warmup) never queues and is `Deferred` (`:2977` → HTTP route), native mode consults no gate at all (`client.rs:830`). Bypass audit: prewarm speculative-deferred and off by default for a local custom provider (`supports_websockets: false`); background compaction is covered because `compact_remote_v2.rs:326` calls the same `stream_responses_http`; memories client gated; thread title unreachable (`app-server-client/src/cloud_backend/thread_title.rs:33-47` needs https plus an allowed ChatGPT host); the GV2 async scorer and GV3 housekeeper samplers cannot be gated without a larger refactor, so serial_local **refuses the config instead of leaving them uncounted** (`config/mod.rs:3580`, called `:4564`), while blocking Guardian review (`features.guardian_approval`) stays available. 7 unit + 6 integration tests green (`--lib serial_local` 26 run, `--test all serial_local` 19 of 20, the miss is G8's HashMap-ordering flake); full `--lib` 3242 run, 3227 passed, 11 failed = the documented environmental baseline, unchanged | done |
+| G5 | Deferral | **passed**: dispatch closure built, not called, at the funnel (`stream_events_utils.rs:418-510`); sealed once per sampling attempt at the barrier; `core/src/session/serial_batch.rs` carries ordinal, `ToolCall`, kind, per-call token and child slot; child ids published per call id by both spawn handlers; batch is attempt-scoped so a retry can never read a stale child | done |
+| G6 | Foreground drain | **passed**: `drain_serial_batch` (`turn.rs:3470+`) runs source order, re-checks stop admission, cancellation, preempt, mail and budget per entry, runs ordinary tools natively and sequentially, launches → joins → releases, and records one bounded output per call id. Proven: `serial_local_zero_eager_launches` (exactly one child thread live), `serial_local_capacity_one_no_limit_error` (10 spawns, zero `AgentLimitReached`), `serial_local_command_between_spawns_sees_first_worker` (real file write read by a real command between two spawns), `serial_local_drain_joins_and_releases_every_worker` | done |
+| G7 | Parent barrier | **passed**: the parent cannot return from `run_sampling_request` while the batch is unsettled, so no further inference, no mailbox drain and no finalization; stop during worker B is proven to cancel that worker, leave queued calls unlaunched (`assert_no_further_launch`) and let a fresh turn succeed | done |
+| G16 | Adversarial review of the accumulated diff | **run, 16 findings, all fixed**: unbounded release after the join (now bounded by `TERMINATE_WINDOW`, a leak stops the batch and says so in the call's output); a V2 completion-mail race that aborted every remaining call in the batch (mail no longer stops admission, and duplicate completion mail is suppressed at `completion.rs:97-107` for serial workers only); native dispatch had been moved outside the turn-state lock (**HEAD ordering restored verbatim** at `stream_events_utils.rs:511-546`); the generation gate was keyed per URL path, not per device (now scheme-folded origin); the join killed live children; release failures logged at `debug!`; the drain skipped `mark_thread_memory_mode_polluted_if_external_context`; `replace_call_output` destroyed the handler's `task_name`/`nickname`/`agent_id` (now merged with `status`/`answer`/`answer_truncated`/`error`, and the tool schema and descriptions updated only under the mode); the `push()` fallback was unimplemented; plus 6 test-integrity defects (dead code path asserted, sleep-based absence proofs, a non-discriminating native-mode test, a stale `TOOL_RUNTIME`, an either/or cancelled-join assertion, and lifecycle tests that never set the mode). Also fixed: two ordered `list_thread_ids` comparisons — `ThreadId` has no `Ord`, so the fix is a `HashSet` compare, and `serial_local_zero_eager_launches` passed 5/5 re-runs in one binary | done |
+| G10 | Local Guardian route | **passed**: `core/src/guardian/serial_route.rs` — `pin_serial_local_review_route` (`:155`) compares a sanitized `RouteIdentity` (`:55`, key names and presence booleans only, never secret values), refuses a different endpoint/provider/credential set with the manual-approval alternative named, pins the model when it came from the catalog, refuses an explicit `auto_review_model_override`, then writes the checked route back into the review config (`:221-227`) so the request cannot drift. Enforced **per request** at the single reviewer funnel `guardian/review.rs:189-201`, because `guardian_model_provider` is host-selected, not a TOML key. A refusal fails closed into `ReviewDecision::denied`. Tests: the sentinel endpoint gets 0 requests, the review is dialled with the parent's slug read off the wire, and the matrix allow/deny/malformed/timeout/outage never yields `Approved` (`core/tests/suite/serial_local_guardian.rs`); `serial_local_grants_no_extra_tools_or_permissions` compares the advertised `tools[]` and the effective permission profile between modes and finds them equal | done |
+| G11 | Diagnostics | **passed**: `SerialBatchStats` (`core/src/session/serial_batch.rs:397-451`) with recorded/pending/running/settled/skipped, sealed, workers joined/released, approval-wait, model requests started/ended, **client attempts vs generations actually started**, peak active generations and a 24-event static-label trail; `generation_gate_stats()` gained `attempts` and `generations_started` (`serial_generation.rs:137,141`, invariant `attempts >= admitted >= generations_started`). Atomics only on the hot path; batch resolved once per gated admission (`client.rs:833-840`); generation-start counted at the first event off the wire (`client.rs:3533-3568`). A test plants markers in a prompt, a tool output and a header value and asserts none appears in either stats struct | done |
+| G17 | Interrupt vs drain teardown (found by G10/G11) | **passed**: `Op::Interrupt` gave the turn task 100 ms (`core/src/tasks/mod.rs:88`) then hard-aborted it, while the drain's worker release is bounded by 10s — an abort landing inside that wait left recorded `function_call`s with **no** output and a slot unreleased. Fixed without touching the grace window: the batch, not the drain's locals, owns outstanding calls (`pop_entry` pops and installs `current` under one lock hold, `serial_batch.rs:346`), a worker release is *claimed* and deferred behind the queued outputs (`turn.rs:3600-3619`, `:3676-3688`), and `settle_interrupted_serial_batch` (`serial_batch.rs:752`, called from `handle_task_abort` at `tasks/mod.rs:1412`) closes every outstanding call and frees claimed workers after a forced teardown. History first, capacity second; a release that cannot finish is reported as possibly-held, never silently retried. `serial_local_stop_during_second_worker` is now aimed at a known point in the drain (worker B's mock held 60s) rather than racing load: **10/10 repeats**, and `serial_local_stop_releases_capacity_for_the_next_turn` proves the next turn's spawn at capacity 1 launches | done |
+| G12 | Test matrix | the plan's eight fixtures as Cargo test targets with latches and bounded timeouts, plus a `serial_local`-prefixed filter that provably selects tests | test |
+| G13 | Cross-process exclusion | two app-server processes against one local endpoint, peak server generation 1, with the process topology proven; or the guarantee narrowed in writing | research + core |
+| G14 | Panel acceptance | the plan's six panel scenarios with mock inference, then a real local-model run reading three marker files, with the parent proven to emit multiple calls in one response | blocked on G0-G2 and on a human at the panel |
+| G15 | Delivery, rollback, handback | VS Code guide, tested rollback in the disposable profile, commit series, handback with concurrency peaks and honest unverified list | docs |
+
+## Operating rules
+
+- Anything that compiles runs **serially**. One `codex-rs/target/` means
+  concurrent cargo invocations block on the target-dir lock; parallel implement
+  agents would burn wall time for nothing. Read-only research and review agents
+  may run in parallel.
+- Measured cycle cost on this machine (use it to budget every gate): cold build
+  19m49s; `cargo check -p codex-config -p codex-core --lib` 37s warm; any edit to
+  core forces ~93s to rebuild the core lib-test target; `codex-config --lib` ~21s
+  warm; no-op cargo invocation ~2s. So core edits are affordable at roughly two
+  minutes per loop, and the integration test target must be run narrow.
+- `agent::control` suites need `RUST_MIN_STACK=134217728`:
+  `agent::control::residency::tests::interrupted_v2_agent_is_lost_after_residency_
+  eviction` overflows the default 8 MB test stack and takes the whole suite down
+  with `STATUS_STACK_OVERFLOW`. Reported as pre-existing (the gate-8 diff adds one
+  `Copy` enum field and a `SerialLocal`-gated check), but **not proven** against a
+  clean HEAD — proving it needs a revert-and-rebuild cycle. Treat as an
+  environment quirk until baselined.
+- Default scheduling and permission behavior must stay bit-identical. Existing
+  suites (`agent::control`, config, guardian) run at every core gate, not only at
+  G12, because the deferral touches the shared dispatch funnel.
+- Evidence classes stay separate: backend test, panel test with mock inference,
+  panel test with a real local model. A terminal-only demonstration is partial
+  progress, per the plan.
+- Panel gates need the user. Automation can prove the backend half — process
+  identity, mock-endpoint request logs, app-server events — but observing the
+  Codex webview, pressing Stop, and answering an approval prompt are manual
+  actions. G14's exit criteria must be written as a scripted procedure for the
+  user, with the automated half captured beforehand.
+
+## Clean-HEAD baseline (measured, separate worktree, 2026-12-18)
+
+A pristine HEAD build in a throwaway worktree with its own target dir. This is
+what the working-tree results must be compared against. Logs kept at
+`n:\Code\BASELINE-LOGS`.
+
+| suite | at HEAD |
+| --- | --- |
+| `--lib` full | 3216 run, 3200-3202 passed, 10-12 failed (±2 noise) |
+| `--lib agent::control` | 105 run, **0 failed** with `RUST_MIN_STACK` |
+| `--lib websocket` / `--lib prewarm` | 24 / 13, **0 failed** |
+| `--lib compact` / `--lib guardian` | 146/2 failed, 182/4 failed |
+| `--test all agent_execution` | 22 run, 0-1 failed (**flaky at HEAD**) |
+| `--test all multi_agent` | 78 run, **0 failed**, stable across repeats |
+| `--test all subagent_notifications` | 58 run, **5 failed**, identical names both runs |
+| `--test all compact` / `--test all guardian` | 295/17-19 failed, 276/38-42 failed (**±5 run-to-run**) |
+| `--test all` full | 3179 run, ~2600-2609 passed, **467-476 failed** at HEAD |
+
+Consequences:
+- The 11 `--lib` failures previously attributed to the gate changes are
+  **pre-existing at HEAD**, same names. The working tree is at or below baseline.
+- The filtered `--test all` suites are unstable by ±2-5; a delta smaller than ~5
+  is noise. Never claim a regression from one run.
+- `cargo test -p codex-core --test all` unfiltered needs `cargo build --workspace
+  --bins` first, or ~650 tests fail on missing helper binaries. Full-suite counts
+  are therefore only comparable bin-to-bin; prefer filtered suites.
+- `codex-code-mode-host` **cannot be built on this machine**: the `v8` build
+  script panics with symlink error 1314 ("A required privilege is not held by the
+  client"). That, plus MCP streamable-HTTP decode failures and deterministic
+  hangs in `scenarios::agent_message_board::http::*`, account for the ~470
+  integration failures at HEAD. A real Linux runner (CI) is the only way to get a
+  clean integration signal here.
+- Two ordered-`list_thread_ids` assertions in `serial_local_execution.rs` were
+  comparing against HashMap iteration order and flaked; fixed to sorted-set
+  comparison.
+
+## Machine constraint discovered
+
+The full `--test all` runs leaked 14,537 `.tmpXXXXXX` test homes into
+`C:\Users\B\AppData\Local\Temp` (killed hung processes left them behind), taking
+C: from 43 GB free to **0 GB**. Reclaimed by deleting today's test temp dirs
+under the user's approval. **All test runs from now on set `TEMP` and `TMP` to
+`I:\Temp\Temp`** (1.1 TB free) per the user's instruction; Claude Code's own temp
+needs `CLAUDE_CODE_TMPDIR` on restart to move off C:.
+
+## Known-failing baseline (do not misattribute)
+
+`cargo test -p codex-core --lib` on this machine, with gate changes applied, is
+`3211 passed; 11 failed; 4 ignored` in 116s. The 11 are environmental, not
+regressions, and reproduce in isolation: 1 symlink-privilege failure
+(`agents_md_paths_preserve_symlinked_cwd`, "A required privilege is not held by
+the client"), 2 from the missing `codex-code-mode-host` binary, 6 MCP/Apps server
+startup failures (`hook_mcp_executor`, `search_mcp_*`,
+`mcp_budget_stop_at_handoff`), 2 Guardian `input_budget` 30s review timeouts.
+Plus `agent::control::residency::tests::interrupted_v2_agent_is_lost_after_residency_
+eviction` needs `RUST_MIN_STACK=134217728` (see operating rules). **This baseline
+is still unverified against a pristine HEAD**; a clean-tree baseline run is owed.
+
+## Join semantics that constrain later gates
+
+- The join settles at the **first** terminal turn status. A worker that receives
+  `trigger_turn` mail afterwards starts a turn the join does not follow, so the
+  parent barrier must not route mail into a worker it is joining.
+- `JoinOutcome::Uncertain` means "already torn down, state may be lost": stop the
+  batch, report the affected call ID, start no further generation. A follow-up
+  `release_worker_capacity` may legitimately return `NotFound`.
+- `release_worker_capacity` is itself unbounded (`wait_until_terminated`), so the
+  drain wraps it in `TERMINATE_WINDOW`; a release that times out is a **leaked
+  slot**, and the batch stops and reports it in that call's output rather than
+  letting the next spawn walk into a capacity error.
+- A joined worker's completion is also delivered as parent mailbox mail by
+  unmodified native machinery. That mail must not stop batch admission, and for
+  serial workers the duplicate copy is suppressed at the source
+  (`agent/control/completion.rs:97-107`), keyed by a marker set written when the
+  child is created. Entries are never removed from that set: thread ids are not
+  reused, and dropping at release reopens the mail window.
+- The drain is exposed on the V2 runtime first — completion mail is the V2
+  delivery path, V1 injects a fragment without a turn — so every runtime needs
+  its own batch test, not just a V1 one.
+
+## Blocked on the user
+
+- G2b and G14 need a human at the panel: launching a disposable VS Code instance
+  is scriptable (`tools/serial_local_dev/launch.ps1`), but reading the webview,
+  pressing Stop and answering an approval prompt are not.
+- G13 and G14 need a real local model endpoint, or explicit acceptance that they
+  ship marked unverified. Decided 2026-12-17: mock endpoints for all scheduling
+  tests now, the real-model procedure delivered as a scripted checklist and
+  marked unverified until an endpoint exists.
+
+## G2 dev harness (built, not yet run against the panel)
+
+`tools/serial_local_dev/` holds the spike runbook: a mock Responses SSE server
+that scripts N spawn calls in one response and logs request boundaries with peak
+concurrency to JSONL, a packager that stages the fork exe with the helpers the
+extension forces on, a disposable `CODEX_HOME` config pinned to that mock as the
+only provider, a backend verifier, and a cleanup script. Corrections it produced
+against this file's assumptions:
+
+- The extension's own `bin/windows-x86_64/codex-package.json` declares
+  `"entrypoint": "bin/codex.exe"` while `codex.exe` sits at that directory's
+  root, so `CodexPackageLayout::from_exe` returns `None` for the shipped layout
+  and helpers resolve as siblings. Do not copy the shipped manifest.
+- Helpers belong in `codex-resources/`, not `codex-path/`; only `rg.exe` goes in
+  `codex-path/`.
+- `codex-windows-sandbox-service.exe` and `codex-exec-server.exe` are absent from
+  the installed extension, so the spike borrows the four helpers that are there
+  and treats the missing two as optional.
+- `chatgpt.cliExecutable` is `scope: application`, so a disposable instance needs
+  its own `--user-data-dir`; there is no `CODEX_HOME` setting — the variable must
+  be set in the shell that starts VS Code (`utils/home-dir/src/lib.rs:14-22`).
+- Main spike risk, unverified: helpers borrowed from extension 26.1215 against
+  the fork's `0.0.0` binary. It only bites when a sandboxed command or the
+  code-mode host runs, which is exactly what the approval check exercises.

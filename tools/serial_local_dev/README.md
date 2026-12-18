@@ -1,0 +1,231 @@
+# serial_local_dev — G2 spike kit
+
+Makes gate **G2 ("the VS Code extension loads the fork binary")** a handful of
+commands once `codex-rs\target\debug\codex.exe` exists. Everything here is
+loopback-only and disposable: it never writes to `%USERPROFILE%\.codex`,
+`%USERPROFILE%\.vscode\extensions`, or `%APPDATA%\Code\User\settings.json`
+unless you pass `set_cli_setting.ps1 -LiveSettingsFile <path>` on purpose.
+
+Read `docs/SERIAL_SUBAGENT_GATES.md` (G2 row) for why a bare `target\debug\codex.exe`
+cannot work: the extension always launches the override with
+`features.windows_sandbox_service=true`, and the fork refuses to fall back to PATH
+when packaged helpers are missing.
+
+## Unverified assumptions
+
+Each of these is a place where the mechanism was inferred, not observed on a real
+panel run. The scripts are written so each one either holds trivially or shows up
+as a FAIL row in `verify_backend.ps1`.
+
+1. **`chatgpt.cliExecutable` must be in the instance's user settings file.** The
+   installed extension declares it `"scope": "application", "restricted": true`
+   (`openai.chatgpt-26.1215.22330-win32-x64\package.json`), and VS Code resolves
+   application-scoped settings from user settings only, not per profile or per
+   folder. I confirmed the declaration locally but not the resolution rule (no
+   docs fetched here), which is why this kit uses `code --user-data-dir <dir>`:
+   for that instance the user settings file *is* `<dir>\settings.json`. If a real
+   VS Code release ignores it there, the fallback is to set the key in
+   `%APPDATA%\Code\User\settings.json` via `-LiveSettingsFile` (restorable).
+2. **`CODEX_HOME` set in the shell that starts `code` reaches the extension host.**
+   The bundle reads `process.env.CODEX_HOME ?? os.homedir()/.codex` and the child
+   inherits `{...process.env}`, so this should hold; not observed yet. The marker
+   header in `config.toml` proves it end-to-end the first run.
+3. **A CODEX_HOME with no `auth.json` still lets the panel start a turn**, because
+   `requires_openai_auth = false` makes app-server answer "no auth step required"
+   (`app-server/src/request_processors/account_processor.rs:1150-1163`). The
+   webview's own gating is not audited. If it demands a sign-in, sign in once
+   inside the disposable window; do not automate credentials.
+4. **The model the panel requests is the model in `config.toml`.** The composer may
+   override it. That matters because the multi-agent surface follows the model:
+   every listed slug in `codex-rs/models-manager/models.json` is
+   `"multi_agent_version": "v2"` (namespace `collaboration`) except `gpt-5.6-luna`
+   and `codex-auto-review` (`v1`, namespace `multi_agent_v1`), and `gpt-5.5`
+   (unset). `verify_backend.ps1` prints the tool namespaces each request actually
+   advertised — re-run the mock with `--multi-agent v2` if you see `collaboration`.
+5. **Helper binaries borrowed from the installed 0.179.0 build are wire-compatible
+   with the fork's 0.0.0 binary.** Not proven. It only bites when a sandboxed
+   command or the code-mode host is actually exercised, which is exactly what a
+   FAIL row plus the `.sandbox-bin` listing will show.
+6. **`codex-exec-server.exe` and `codex-windows-sandbox-service.exe` are not needed
+   for a plain panel turn.** Neither ships inside the installed extension
+   (verified against `bin\windows-x86_64`), yet both are fork build targets
+   (`.github/workflows/rust-release-windows.yml:14`). Nothing in the Rust tree
+   reads the manifest's `execServer` key.
+7. **The staged `codex-package.json` `version` is the version the binary reports**
+   (`codex-rs/build-info/src/lib.rs:107-119` prefers the manifest version), so
+   `--version` shows `0.0.0` only because we write `0.0.0`. Copying the donor's
+   `0.179.0` there would fake the evidence.
+8. `Get-NetTCPConnection`, `curl.exe` and `python` are on PATH (verified here:
+   Python 3.12.10, curl 8.10.1, `code` 1.141.0 at
+   `C:\Users\B\AppData\Local\Programs\Microsoft VS Code\bin`).
+
+## Files
+
+| file | what it does |
+| --- | --- |
+| `stage_package.ps1` | builds the package dir around the fork exe + writes `codex-package.json`, the disposable `CODEX_HOME`, the scratch workspace, and `state.json` |
+| `config.toml` | template for the disposable CODEX_HOME: one provider, the loopback mock, marker header, `analytics.enabled=false` |
+| `set_cli_setting.ps1` | writes `chatgpt.cliExecutable` into the disposable instance's settings, recording the previous value |
+| `settings.json` | the same fragment, documented, for hand editing |
+| `launch.ps1` | starts the mock, exports `CODEX_HOME`, opens the disposable Code window |
+| `mock_responses_server.py` | loopback Responses API mock + JSONL request log + `--self-test` |
+| `verify_backend.ps1` | the proof: process identity, version, mock log, CODEX_HOME writes, extension-host log, sockets |
+| `cleanup.ps1` | restores the setting, stops only what this kit started, deletes the disposable paths |
+
+## Runbook
+
+One PowerShell session, from this directory, for every step (the `CODEX_HOME`
+export must survive into the `code` launch):
+
+```powershell
+cd n:\Code\CODEX-SERIAL\tools\serial_local_dev
+
+python mock_responses_server.py --self-test     # optional 10s check of the mock itself
+.\stage_package.ps1                             # needs codex-rs\target\debug\codex.exe (G0)
+.\set_cli_setting.ps1
+.\launch.ps1                                    # mock window + CODEX_HOME + Code window
+#  in Code: sidebar -> folder is scratch-workspace -> send one message
+.\verify_backend.ps1 -RequirePanel -Probe
+.\cleanup.ps1
+```
+
+`-SkipVersionCheck` keeps `verify_backend.ps1` from executing the staged binary at
+all; `-DryRun` on `cleanup.ps1` prints what it would remove.
+
+Then, for the multi-agent shape, relaunch the mock with a scripted batch:
+
+```powershell
+.\launch.ps1 -MockMode auto -ToolCalls 3 -MultiAgent v1   # or -MultiAgent v2
+```
+
+`verify_backend.ps1` prints one `PASS`/`FAIL` row per claim:
+
+- a running `codex.exe` whose **image path is the staged fork binary** and whose
+  command line is the extension's `app-server --analytics-default-enabled` form;
+- that binary's `--version` contains `0.0.0`;
+- mock JSONL: request count, how many carry the disposable-home marker header,
+  the model each request named, the multi-agent namespaces each request
+  advertised, and **peak concurrent streams** computed by sweeping
+  request-start/stream-end intervals (the mock holds each stream open for
+  `--hold-seconds`, and `config.toml` zeroes retries, so one row pair = one
+  generation);
+- a `rollout-*.jsonl` under the disposable `CODEX_HOME\sessions` newer than
+  staging, and **no** new rollout under `%USERPROFILE%\.codex\sessions`;
+- the extension host's own `Codex.log` line `Spawning codex app-server`;
+- every established TCP peer of that process is loopback.
+
+## What is spike-only
+
+- **Helpers are copied from the installed extension** (`openai.chatgpt-*\bin\windows-x86_64`)
+  because building them is gated on G0. Mixed versions are unverified
+  (assumption 5). For a real build use `-HelperSource fork`, after
+  `cargo build -p codex-code-mode-host -p codex-windows-sandbox --bins -p codex-exec-server -p codex-windows-sandbox-service`
+  (`[[bin]]` targets: `codex-rs/code-mode-host/Cargo.toml:7-9`,
+  `codex-rs/windows-sandbox-rs/Cargo.toml:13-19`,
+  `codex-rs/windows-sandbox-service/Cargo.toml:12-14`).
+- **`codex-package.json` is written by hand.** Field names and values come from
+  `scripts/codex_package/layout.py:75-84` and the reader in
+  `codex-rs/install-context/src/lib.rs:145-152, 224-274`. A delivery build should
+  run the repo builder instead — it also validates the tree
+  (`layout.py:validate_package_dir`) and needs a real `codex-exec-server`:
+
+  ```powershell
+  $env:CODEX_REPO_ROOT = "n:\Code\CODEX-SERIAL"   # scripts/codex_package/targets.py:15-21
+  python scripts\build_codex_package.py --target x86_64-pc-windows-msvc --variant codex `
+    --package-version <semver> --force `
+    --entrypoint-bin codex-rs\target\debug\codex.exe `
+    --code-mode-host-bin codex-rs\target\debug\codex-code-mode-host.exe `
+    --exec-server-bin codex-rs\target\debug\codex-exec-server.exe `
+    --codex-command-runner-bin codex-rs\target\debug\codex-command-runner.exe `
+    --codex-windows-sandbox-setup-bin codex-rs\target\debug\codex-windows-sandbox-setup.exe `
+    --rg-bin <rg.exe> --package-dir build\pkg
+  ```
+- **`-Link` makes hard links** into `target\debug`. Fast, but a rebuild replaces
+  the bytes under the staged name too; the default is a real copy.
+- **The mock is not a model.** It scripts text and tool calls, so it proves
+  plumbing (G2) and request/concurrency accounting, not inference behaviour. G13's
+  cross-process exclusion and G14's real-local-model run still need a real
+  endpoint.
+
+## Layouts the fork accepts
+
+`stage_package.ps1 -Layout canonical` (default, mirrors `layout.py`):
+
+```
+staged\codex-package.json          layoutVersion 1, entrypoint "bin/codex.exe"
+staged\bin\codex.exe               fork binary; exe dir named "bin" => from_package_bin_dir()
+staged\bin\codex-code-mode-host.exe
+staged\codex-resources\codex-command-runner.exe
+staged\codex-resources\codex-windows-sandbox-setup.exe
+staged\codex-path\rg.exe
+```
+
+`-Layout flat` (mirrors the shipped extension / WinGet): everything as siblings of
+`codex.exe`, and `entrypoint` must then equal the exe's file name, because
+`install-context` only recognises that shape when it does
+(`codex-rs/install-context/src/lib.rs:229-240`). Helper lookup in either layout:
+sibling next to the exe, else `..\codex-resources\`
+(`codex-rs/windows-sandbox-rs/src/helper_materialization.rs:169-186`).
+
+## Mock wire format (what the fork actually sends/expects)
+
+- `POST {base_url}/responses`, `Accept: text/event-stream`, body is plain JSON for
+  a custom provider (`codex-rs/codex-api/src/endpoint/responses.rs:180-190`,
+  `codex-rs/core/src/client.rs:2269-2278`).
+- The client forwards only SSE `data:` frames and dispatches on the JSON `type`
+  field (`codex-rs/codex-client/src/sse.rs:22-27`,
+  `codex-rs/codex-api/src/common.rs:200`); `event:` names are cosmetic.
+- A stream must end in `response.completed` or the client says
+  "stream closed before response.completed" (`codex-rs/core/src/client.rs:3561-3563`).
+- Tool call item: `{"type":"function_call","call_id":...,"namespace":...,"name":...,"arguments":"..."}`
+  (`codex-rs/core/tests/common/responses.rs:1094-1110`). V1 spawn: namespace
+  `multi_agent_v1`, name `spawn_agent`, args `{message}`
+  (`codex-rs/core/src/tools/handlers/multi_agents/spawn.rs:34, 245-254`); V2:
+  namespace `collaboration`, args `{message, task_name}`
+  (`codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs:211-222`,
+  `codex-rs/core/src/tools/spec_plan.rs:1051-1075`).
+- Frame format copied from the fork's own test mock
+  (`codex-rs/core/tests/common/responses.rs:864-877`).
+
+## The half only a human can do
+
+`verify_backend.ps1` proves the backend. These four are panel observations, and G2
+is not closed until someone records them in the disposable window:
+
+1. the reply you see in the panel is the mock's text (`serial-local-dev mock reply
+   (mock request #N)`), not a real model answer;
+2. an approval prompt for a shell command appears and its Allow button runs the
+   command in `scratch-workspace` (this is what exercises the staged helpers —
+   watch `codex-home\.sandbox-bin\codex-command-runner-<size>-<mtime>.exe` appear);
+3. Stop mid-turn ends the turn, and the mock log stops growing;
+4. the model picker / request log agrees on one model (`verify_backend.ps1` prints
+   the `model` of every request).
+
+## Already checked on this machine (2026-12-17)
+
+- `staged\bin\codex.exe --version` → `codex-cli 0.0.0` on the G0 fork binary
+  (419 MB `codex-rs\target\debug\codex.exe`), with `codex-package.json` version 0.0.0.
+- Six running `codex.exe` app-servers (three installed extension versions plus one
+  HybridCodex release) all carry exactly
+  `-c features.code_mode_host=true -c features.windows_sandbox_service=true app-server --analytics-default-enabled`.
+- The shipped extension's own `bin\windows-x86_64` contains no
+  `codex-exec-server.exe` and no `codex-windows-sandbox-service.exe`, and its
+  `codex-package.json` claims `"entrypoint": "bin/codex.exe"` while `codex.exe`
+  actually sits at the package root. Consequence: for the shipped build
+  `CodexPackageLayout::from_exe` finds no package (the exe dir is named
+  `windows-x86_64`, and the flat branch needs `entrypoint` to equal the exe file
+  name), so its helpers resolve as siblings. Do not treat the shipped manifest as a
+  template - that is why `stage_package.ps1` writes its own.
+- `code --help` (1.141.0) lists `--user-data-dir` and `--extensions-dir` as
+  separate flags, so a disposable user-data dir still loads the installed extension.
+
+## Troubleshooting
+
+| symptom | where to look |
+| --- | --- |
+| panel shows the stock CLI anyway | `verify_backend.ps1` process rows: the extension host only re-reads the setting on window reload; `chatgpt.cliExecutable` is application-scope (assumption 1) |
+| `helper not found next to current executable or under codex-resources` | staging missed a helper: compare `staged\` against `-Layout` in this README; that message is `helper_materialization.rs:157-167` |
+| no requests in the mock log | the app-server is talking to a different port or a different CODEX_HOME: check `Get-Content $HOME\.codex\config.toml`-equivalent, i.e. `codex-home\config.toml`, and the `CODEX_HOME=` line `launch.ps1` printed |
+| 401 / login prompt | assumption 3; sign in once inside the disposable window |
+| `--version` prints something other than 0.0.0 | someone copied a donor `version` into `codex-package.json` (assumption 7) |
+| mock says `parallel_tool_calls: false` | expected: the client clears it when the model has `use_responses_lite` (`codex-rs/core/src/client.rs:1525`); it does not stop the mock from emitting several `output_item.done` calls |

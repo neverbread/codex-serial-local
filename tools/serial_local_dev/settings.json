@@ -1,0 +1,33 @@
+{
+  // Fragment for the disposable VS Code instance. set_cli_setting.ps1 merges the
+  // first key into <user-data-dir>\settings.json; the rest are optional comfort.
+  //
+  // `chatgpt.cliExecutable` is declared by the installed extension as
+  //   "scope": "application", "restricted": true
+  // (C:\Users\<you>\.vscode\extensions\openai.chatgpt-<version>-win32-x64\package.json),
+  // which means it is NOT readable from a workspace/folder settings.json and not
+  // per-profile: VS Code resolves application-scoped settings from the instance's
+  // user settings file only. That is why this spike uses `code --user-data-dir
+  // <scratch>\vscode-user` - for that instance the user settings file is
+  // <scratch>\vscode-user\settings.json, so the spike stays disposable and never
+  // edits the live %APPDATA%\Code\User\settings.json.
+  //
+  // Read-back site in the shipped bundle (extension\out\extension.js):
+  //   function c8t(e){...let r=Si("cliExecutable"); if(r&&r.trim().length>0) return r;
+  //     ... Uri.joinPath(e, `bin/${platform}-${arch}/codex.exe`).fsPath }
+  // and the spawn site: `wGe(...)` -> spawn(c8t(extUri), ["-c","features.code_mode_host=true",
+  //   "-c","features.windows_sandbox_service=true","app-server","--analytics-default-enabled"],
+  //   {env:{...process.env, PATH: process.env.PATH + ";" + <ext>/bin/windows-x86_64, ...}})
+  //
+  // There is NO setting for CODEX_HOME. The extension host resolves it as
+  // `process.env.CODEX_HOME ?? os.homedir()/.codex` (same bundle, `resolveCodexHome`),
+  // and the Rust side honors the same variable (codex-rs/utils/home-dir/src/lib.rs:14-22).
+  // So CODEX_HOME must be set in the environment of the process that launches Code.
+  "chatgpt.cliExecutable": "__STAGED_EXE__",
+
+  // Optional: surface the sidebar on start so the panel is ready to type into.
+  "chatgpt.openOnStartup": true,
+
+  // Optional keeps the disposable window from restoring old workspaces.
+  "window.restoreWindows": "none"
+}
