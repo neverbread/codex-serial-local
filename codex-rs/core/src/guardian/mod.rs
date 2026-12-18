@@ -32,6 +32,8 @@ pub(crate) use reviewer_config::resolve_review_model;
 mod routing;
 pub(crate) use routing::ParentResponse;
 pub(crate) use routing::PendingReviewRouting;
+mod serial_route;
+pub(crate) use serial_route::pin_serial_local_review_route;
 mod runtime;
 mod score_authorization;
 pub use score_authorization::ScoreAuthorization;

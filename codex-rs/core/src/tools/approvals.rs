@@ -714,6 +714,11 @@ impl Session {
         ctx: &ApprovalContext,
         user_prompt: impl Future<Output = ApprovalResolution>,
     ) -> ApprovalResolution {
+        // Gate G11: from here the session that owns this call is waiting on an approval decision,
+        // whoever makes it - the local Guardian reviewer or the user. Only a session running a
+        // serial batch reports anything, and the wait is the state a diagnostic needs while the
+        // batch's other calls stay queued behind it.
+        let _approval_wait = crate::session::serial_batch::note_approval_wait(self.thread_id);
         if ctx.requires_human_approval() {
             user_prompt.await
         } else if let Some(decision) = self.request_guardian_approval(action.clone(), ctx).await {

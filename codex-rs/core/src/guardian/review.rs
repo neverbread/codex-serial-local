@@ -136,7 +136,7 @@ pub(super) async fn guardian_review_session_config(
         Some(network_proxy) => Some(network_proxy.proxy().current_cfg().await?),
         None => None,
     };
-    let (review_model, guardian_model_info) =
+    let (mut review_model, guardian_model_info) =
         super::reviewer_config::resolve_review_model(session, context).await?;
     let reviewer_config = session
         .services
@@ -180,6 +180,26 @@ pub(super) async fn guardian_review_session_config(
         retrieval,
         managed_reviewer.as_ref(),
     )?;
+    // Gate G10: in `agents.subagent_execution_mode = "serial_local"` the reviewer's route is
+    // confirmed here, against the resolved provider of the config the review will actually run
+    // with, and pinned to the parent's - never inferred from whether `guardian_model_provider`
+    // happened to be set. This is on the way to every reviewer session (blocking review, attached
+    // review and prewarm all come through here), and a refusal is returned as an ordinary review
+    // build failure, which existing policy already fails closed on.
+    if let Some(route) = super::pin_serial_local_review_route(
+        turn.config.as_ref(),
+        context.model_info.slug.as_str(),
+        &mut spawn_config,
+        &mut review_model,
+    )? {
+        tracing::debug!(
+            service = %route.service,
+            provider_id = %route.provider_id,
+            review_model = %route.model,
+            review_model_pinned = route.model_pinned,
+            "serial local: Guardian review route pinned to the selected parent"
+        );
+    }
     if context.model_info.computer_use_review_required() {
         // Mail can share a turn, so install the policy at startup instead of
         // modifying an active conversation when its first computer-use request arrives.
