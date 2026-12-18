@@ -1,0 +1,652 @@
+//! Serial-subagent lifecycle gates: join one child task, then release what it held.
+//!
+//! Backend-only (mock Responses) coverage for G3 (join primitive) and G4 (worker release) of
+//! `docs/SERIAL_SUBAGENT_GATES.md`. Every assertion is a count, an observed thread ID or a
+//! captured string; none of them wait on model prose.
+
+use anyhow::Result;
+use codex_core::JoinOutcome;
+use codex_core::WorkerRelease;
+use codex_features::Feature;
+use codex_protocol::ThreadId;
+use codex_protocol::protocol::AgentStatus;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::MultiAgentVersion;
+use codex_protocol::protocol::Op;
+use core_test_support::responses::ResponseMock;
+use core_test_support::responses::ev_assistant_message;
+use core_test_support::responses::ev_completed;
+use core_test_support::responses::ev_function_call_with_namespace;
+use core_test_support::responses::ev_response_created;
+use core_test_support::responses::mount_response_once_match;
+use core_test_support::responses::mount_sse_once_match;
+use core_test_support::responses::sse;
+use core_test_support::responses::sse_completed;
+use core_test_support::responses::sse_failed;
+use core_test_support::responses::sse_response;
+use core_test_support::responses::start_mock_server;
+use core_test_support::test_codex::TestCodex;
+use core_test_support::test_codex::TestCodexBuilder;
+use core_test_support::test_codex::test_codex;
+use core_test_support::wait_for_event;
+use serde_json::Value;
+use serde_json::json;
+use std::time::Duration;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+const V1_NAMESPACE: &str = "multi_agent_v1";
+const V2_NAMESPACE: &str = "collaboration";
+const FIRST_PROMPT: &str = "first serial batch";
+const SECOND_PROMPT: &str = "second serial batch";
+const FIRST_TASK: &str = "first worker task";
+const SECOND_TASK: &str = "second worker task";
+const FIRST_ANSWER: &str = "first worker final answer";
+const SECOND_ANSWER: &str = "second worker final answer";
+const CAPACITY_ERROR: &str = "limit reached";
+/// A join must settle on its own. This bound only proves the join is not unbounded; the join
+/// has internal bounds (park window plus terminate window) well inside it.
+const JOIN_BOUND: Duration = Duration::from_secs(/*secs*/ 30);
+/// Release waits for the child session loop to exit, so a stalled turn is aborted first. Bounded
+/// here so a broken release fails this test instead of hanging the suite.
+const RELEASE_BOUND: Duration = Duration::from_secs(/*secs*/ 20);
+/// Long enough that a response that never arrives keeps the worker's turn running.
+const STALLED_RESPONSE: Duration = Duration::from_secs(/*secs*/ 60);
+
+fn body_json(request: &wiremock::Request) -> Value {
+    serde_json::from_slice(&request.body).unwrap_or(Value::Null)
+}
+
+fn body_contains(request: &wiremock::Request, text: &str) -> bool {
+    body_json(request).to_string().contains(text)
+}
+
+fn has_call_output(request: &wiremock::Request, call_id: &str) -> bool {
+    body_json(request)
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some("function_call_output")
+                    && item.get("call_id").and_then(Value::as_str) == Some(call_id)
+            })
+        })
+}
+
+/// Matcher for the worker's own request, kept disjoint from the parent mounts the way
+/// `agent_execution.rs` does, so a test can stall or fail exactly one request.
+fn worker_matcher(
+    task: &'static str,
+    parent_call_id: &'static str,
+) -> impl Fn(&wiremock::Request) -> bool + Clone + Send + Sync + 'static {
+    move |request: &wiremock::Request| {
+        body_contains(request, task) && !has_call_output(request, parent_call_id)
+    }
+}
+
+/// Mounts one parent turn: a single `spawn_agent` call, then the follow-up request carrying its
+/// output. Returns the follow-up mock, whose recorded request holds the tool output.
+async fn mount_parent_spawn_turn(
+    server: &wiremock::MockServer,
+    prompt: &'static str,
+    call_id: &'static str,
+    namespace: &'static str,
+    arguments: Value,
+) -> ResponseMock {
+    let response_id = format!("resp-{call_id}");
+    mount_sse_once_match(
+        server,
+        move |request: &wiremock::Request| {
+            body_contains(request, prompt) && !has_call_output(request, call_id)
+        },
+        sse(vec![
+            ev_response_created(&response_id),
+            ev_function_call_with_namespace(
+                call_id,
+                namespace,
+                "spawn_agent",
+                &arguments.to_string(),
+            ),
+            ev_completed(&response_id),
+        ]),
+    )
+    .await;
+
+    let followup_id = format!("resp-{call_id}-followup");
+    mount_sse_once_match(
+        server,
+        move |request: &wiremock::Request| has_call_output(request, call_id),
+        sse(vec![
+            ev_response_created(&followup_id),
+            ev_assistant_message(&format!("msg-{call_id}"), "parent acknowledged the worker"),
+            ev_completed(&followup_id),
+        ]),
+    )
+    .await
+}
+
+/// Mounts the worker's own request: one final assistant message, unless a test overrides it.
+async fn mount_worker_answer(
+    server: &wiremock::MockServer,
+    task: &'static str,
+    parent_call_id: &'static str,
+    answer: &'static str,
+) {
+    let response_id = format!("resp-worker-{parent_call_id}");
+    mount_sse_once_match(
+        server,
+        worker_matcher(task, parent_call_id),
+        sse(vec![
+            ev_response_created(&response_id),
+            ev_assistant_message(&format!("msg-worker-{parent_call_id}"), answer),
+            ev_completed(&response_id),
+        ]),
+    )
+    .await;
+}
+
+/// A V1 tree. `gpt-5.5` is pinned to the V1 runtime so the model catalog cannot silently select
+/// V2. The capacity-one tests set `Config::agent_max_threads` (the V1 registry limit) to 1.
+fn v1_builder() -> TestCodexBuilder {
+    test_codex().with_model_info_override("gpt-5.5", |model| {
+        model.multi_agent_version = Some(MultiAgentVersion::V1);
+    })
+}
+
+/// A V2 tree with capacity for exactly one worker: `max_concurrent_threads_per_session` counts
+/// the root, so two is the value that leaves one slot for a subagent.
+fn v2_builder() -> TestCodexBuilder {
+    test_codex()
+        .with_model("gpt-5.6-sol")
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::Collab)
+                .expect("test config should allow feature update");
+            config
+                .features
+                .enable(Feature::MultiAgentV2)
+                .expect("test config should allow feature update");
+            config.multi_agent_v2.max_concurrent_threads_per_session = 2;
+        })
+}
+
+async fn created_thread(created: &mut broadcast::Receiver<ThreadId>) -> ThreadId {
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 10), created.recv())
+        .await
+        .expect("a worker thread should be created")
+        .expect("thread-created subscription should stay open")
+}
+
+/// Settles the join and fails the test, rather than hanging, if the join never returns.
+async fn join_bounded(
+    test: &TestCodex,
+    worker: ThreadId,
+    cancel: &CancellationToken,
+) -> JoinOutcome {
+    tokio::time::timeout(JOIN_BOUND, test.codex.join_agent_task(worker, cancel))
+        .await
+        .unwrap_or_else(|_| panic!("join for {worker} did not settle within {JOIN_BOUND:?}"))
+}
+
+async fn release_bounded(test: &TestCodex, worker: ThreadId) -> WorkerRelease {
+    tokio::time::timeout(RELEASE_BOUND, test.codex.release_agent_worker(worker))
+        .await
+        .unwrap_or_else(|_| {
+            panic!("release for {worker} did not complete within {RELEASE_BOUND:?}")
+        })
+        .expect("release should succeed")
+}
+
+/// A worker that completed before the join existed is still observed, and its answer text
+/// survives the release that follows, because capture happens before teardown.
+#[tokio::test]
+async fn serial_local_join_captures_fast_completed_worker_before_release() -> Result<()> {
+    let server = start_mock_server().await;
+    mount_parent_spawn_turn(
+        &server,
+        FIRST_PROMPT,
+        "call-first",
+        V1_NAMESPACE,
+        json!({ "message": FIRST_TASK, "fork_context": false }),
+    )
+    .await;
+    mount_worker_answer(&server, FIRST_TASK, "call-first", FIRST_ANSWER).await;
+
+    let test = v1_builder().build(&server).await?;
+    let root_id = test.session_configured.thread_id;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    test.submit_text_turn(FIRST_PROMPT).await?;
+    let worker_id = created_thread(&mut created).await;
+    let worker = test.thread_manager.get_thread(worker_id).await?;
+    // Register the join only after the worker's terminal turn is already public: the join must
+    // read the current status from its first snapshot instead of waiting for an update.
+    wait_for_event(worker.as_ref(), |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+
+    let outcome = join_bounded(&test, worker_id, &CancellationToken::new()).await;
+    assert!(
+        matches!(outcome, JoinOutcome::Completed { thread_id, .. } if thread_id == worker_id),
+        "unexpected join outcome: {outcome:?}"
+    );
+    assert_eq!(outcome.answer(), Some(FIRST_ANSWER));
+    assert_eq!(
+        worker.agent_status().await,
+        AgentStatus::Completed(Some(FIRST_ANSWER.to_string()))
+    );
+    assert!(
+        test.thread_manager.get_thread(worker_id).await.is_ok(),
+        "a completed worker stays live until it is released"
+    );
+
+    let release = test.codex.release_agent_worker(worker_id).await?;
+    assert_eq!(
+        release,
+        WorkerRelease::Stopped {
+            thread_id: worker_id
+        }
+    );
+    assert_eq!(
+        outcome.answer(),
+        Some(FIRST_ANSWER),
+        "the captured answer must survive release"
+    );
+    assert!(
+        test.thread_manager.get_thread(worker_id).await.is_err(),
+        "release must unload the worker runtime"
+    );
+    assert_eq!(test.thread_manager.list_thread_ids().await, vec![root_id]);
+
+    Ok(())
+}
+
+/// A worker whose own inference request fails settles as an error with no answer text.
+#[tokio::test]
+async fn serial_local_join_reports_errored_worker_without_answer() -> Result<()> {
+    let server = start_mock_server().await;
+    mount_parent_spawn_turn(
+        &server,
+        FIRST_PROMPT,
+        "call-first",
+        V1_NAMESPACE,
+        json!({ "message": FIRST_TASK, "fork_context": false }),
+    )
+    .await;
+    mount_response_once_match(
+        &server,
+        worker_matcher(FIRST_TASK, "call-first"),
+        sse_response(sse_failed(
+            "worker-failed",
+            "insufficient_quota",
+            "worker quota exceeded",
+        )),
+    )
+    .await;
+
+    let test = v1_builder().build(&server).await?;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    test.submit_text_turn(FIRST_PROMPT).await?;
+    let worker_id = created_thread(&mut created).await;
+
+    let outcome = join_bounded(&test, worker_id, &CancellationToken::new()).await;
+    assert!(
+        matches!(outcome, JoinOutcome::Errored { .. }),
+        "unexpected join outcome: {outcome:?}"
+    );
+    assert_eq!(outcome.answer(), None);
+    assert_eq!(
+        release_bounded(&test, worker_id).await,
+        WorkerRelease::Stopped {
+            thread_id: worker_id
+        }
+    );
+
+    Ok(())
+}
+
+/// An ID this tree never registered is reported as missing, not as an invented result.
+#[tokio::test]
+async fn serial_local_join_of_unknown_worker_is_not_found() -> Result<()> {
+    let server = start_mock_server().await;
+    let test = v1_builder().build(&server).await?;
+    let missing = ThreadId::new();
+
+    let outcome = join_bounded(&test, missing, &CancellationToken::new()).await;
+    assert_eq!(outcome, JoinOutcome::NotFound { thread_id: missing });
+    assert_eq!(
+        release_bounded(&test, missing).await,
+        WorkerRelease::NotFound { thread_id: missing }
+    );
+    assert_eq!(
+        test.thread_manager.list_thread_ids().await,
+        vec![test.session_configured.thread_id]
+    );
+
+    Ok(())
+}
+
+/// Join plus release frees the V1 registry slot, so a capacity-one tree accepts the next worker
+/// with no manual counter edits and no `AgentLimitReached`.
+#[tokio::test]
+async fn serial_local_v1_release_frees_capacity_one_for_the_next_worker() -> Result<()> {
+    let server = start_mock_server().await;
+    mount_parent_spawn_turn(
+        &server,
+        FIRST_PROMPT,
+        "call-first",
+        V1_NAMESPACE,
+        json!({ "message": FIRST_TASK, "fork_context": false }),
+    )
+    .await;
+    mount_worker_answer(&server, FIRST_TASK, "call-first", FIRST_ANSWER).await;
+    let second_followup = mount_parent_spawn_turn(
+        &server,
+        SECOND_PROMPT,
+        "call-second",
+        V1_NAMESPACE,
+        json!({ "message": SECOND_TASK, "fork_context": false }),
+    )
+    .await;
+    mount_worker_answer(&server, SECOND_TASK, "call-second", SECOND_ANSWER).await;
+
+    let test = test_codex()
+        .with_model_info_override("gpt-5.5", |model| {
+            model.multi_agent_version = Some(MultiAgentVersion::V1);
+        })
+        .with_config(|config| {
+            config.agent_max_threads = Some(1);
+        })
+        .build(&server)
+        .await?;
+    let root_id = test.session_configured.thread_id;
+    let mut created = test.thread_manager.subscribe_thread_created();
+
+    test.submit_text_turn(FIRST_PROMPT).await?;
+    let first_worker = created_thread(&mut created).await;
+    let first_outcome = join_bounded(&test, first_worker, &CancellationToken::new()).await;
+    assert_eq!(first_outcome.answer(), Some(FIRST_ANSWER));
+    assert_eq!(
+        release_bounded(&test, first_worker).await,
+        WorkerRelease::Stopped {
+            thread_id: first_worker
+        }
+    );
+    assert_eq!(test.thread_manager.list_thread_ids().await, vec![root_id]);
+
+    test.submit_text_turn(SECOND_PROMPT).await?;
+    let second_worker = created_thread(&mut created).await;
+    assert_ne!(first_worker, second_worker);
+    let spawn_output = second_followup
+        .function_call_output_text("call-second")
+        .expect("second spawn output");
+    assert!(
+        !spawn_output.contains(CAPACITY_ERROR),
+        "second spawn hit the capacity limit: {spawn_output}"
+    );
+    assert_eq!(test.thread_manager.list_thread_ids().await.len(), 2);
+
+    let second_outcome = join_bounded(&test, second_worker, &CancellationToken::new()).await;
+    assert_eq!(second_outcome.answer(), Some(SECOND_ANSWER));
+
+    Ok(())
+}
+
+/// Control for the gate above: a completed-but-unclosed V1 worker keeps its registry slot, so
+/// the capacity error is what a join-and-release actually removes.
+#[tokio::test]
+async fn serial_local_v1_completed_worker_without_release_holds_capacity_one() -> Result<()> {
+    let server = start_mock_server().await;
+    mount_parent_spawn_turn(
+        &server,
+        FIRST_PROMPT,
+        "call-first",
+        V1_NAMESPACE,
+        json!({ "message": FIRST_TASK, "fork_context": false }),
+    )
+    .await;
+    mount_worker_answer(&server, FIRST_TASK, "call-first", FIRST_ANSWER).await;
+    let second_followup = mount_parent_spawn_turn(
+        &server,
+        SECOND_PROMPT,
+        "call-second",
+        V1_NAMESPACE,
+        json!({ "message": SECOND_TASK, "fork_context": false }),
+    )
+    .await;
+
+    let test = test_codex()
+        .with_model_info_override("gpt-5.5", |model| {
+            model.multi_agent_version = Some(MultiAgentVersion::V1);
+        })
+        .with_config(|config| {
+            config.agent_max_threads = Some(1);
+        })
+        .build(&server)
+        .await?;
+    let root_id = test.session_configured.thread_id;
+    let mut created = test.thread_manager.subscribe_thread_created();
+
+    test.submit_text_turn(FIRST_PROMPT).await?;
+    let first_worker = created_thread(&mut created).await;
+    let outcome = join_bounded(&test, first_worker, &CancellationToken::new()).await;
+    assert_eq!(outcome.answer(), Some(FIRST_ANSWER));
+
+    test.submit_text_turn(SECOND_PROMPT).await?;
+    let spawn_output = second_followup
+        .function_call_output_text("call-second")
+        .expect("second spawn output");
+    assert!(
+        spawn_output.contains(CAPACITY_ERROR),
+        "expected the capacity error without a release, got: {spawn_output}"
+    );
+    // Only the root and the unreleased worker remain.
+    assert_eq!(test.thread_manager.list_thread_ids().await.len(), 2);
+    let worker = test
+        .thread_manager
+        .get_thread(first_worker)
+        .await
+        .expect("the unreleased worker stays live");
+    assert!(
+        !worker.has_active_turn().await,
+        "the joined worker is idle but still occupies the slot"
+    );
+
+    assert_eq!(
+        release_bounded(&test, first_worker).await,
+        WorkerRelease::Stopped {
+            thread_id: first_worker
+        }
+    );
+    assert_eq!(test.thread_manager.list_thread_ids().await, vec![root_id]);
+
+    Ok(())
+}
+
+/// The same gate on the V2 runtime: after a join and a release the worker is no longer resident,
+/// and the next worker takes the slot without an `AgentLimitReached`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serial_local_v2_release_frees_residency_for_the_next_worker() -> Result<()> {
+    let server = start_mock_server().await;
+    mount_parent_spawn_turn(
+        &server,
+        FIRST_PROMPT,
+        "call-first",
+        V2_NAMESPACE,
+        json!({ "message": FIRST_TASK, "task_name": "alpha", "fork_turns": "none" }),
+    )
+    .await;
+    mount_worker_answer(&server, FIRST_TASK, "call-first", FIRST_ANSWER).await;
+    let second_followup = mount_parent_spawn_turn(
+        &server,
+        SECOND_PROMPT,
+        "call-second",
+        V2_NAMESPACE,
+        json!({ "message": SECOND_TASK, "task_name": "beta", "fork_turns": "none" }),
+    )
+    .await;
+    mount_worker_answer(&server, SECOND_TASK, "call-second", SECOND_ANSWER).await;
+
+    let test = v2_builder().build(&server).await?;
+    let root_id = test.session_configured.thread_id;
+    let mut created = test.thread_manager.subscribe_thread_created();
+
+    test.submit_text_turn(FIRST_PROMPT).await?;
+    let first_worker = created_thread(&mut created).await;
+    let first_outcome = join_bounded(&test, first_worker, &CancellationToken::new()).await;
+    assert_eq!(first_outcome.answer(), Some(FIRST_ANSWER));
+    assert!(
+        test.thread_manager.get_thread(first_worker).await.is_ok(),
+        "a settled V2 worker stays resident until released"
+    );
+
+    assert_eq!(
+        release_bounded(&test, first_worker).await,
+        WorkerRelease::Stopped {
+            thread_id: first_worker
+        }
+    );
+    assert_eq!(
+        test.thread_manager.list_thread_ids().await,
+        vec![root_id],
+        "release must free V2 residency and the execution guard"
+    );
+
+    test.submit_text_turn(SECOND_PROMPT).await?;
+    let second_worker = created_thread(&mut created).await;
+    assert_ne!(first_worker, second_worker);
+    let spawn_output = second_followup
+        .function_call_output_text("call-second")
+        .expect("second spawn output");
+    assert!(
+        !spawn_output.contains(CAPACITY_ERROR),
+        "second V2 spawn hit the capacity limit: {spawn_output}"
+    );
+
+    let second_outcome = join_bounded(&test, second_worker, &CancellationToken::new()).await;
+    assert_eq!(second_outcome.answer(), Some(SECOND_ANSWER));
+
+    Ok(())
+}
+
+/// An interrupted worker is not `final`, so the join settles it by checking that the aborted
+/// turn released its slot instead of waiting for a status update that will never arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serial_local_join_interrupted_worker_does_not_hang() -> Result<()> {
+    let server = start_mock_server().await;
+    mount_parent_spawn_turn(
+        &server,
+        FIRST_PROMPT,
+        "call-first",
+        V1_NAMESPACE,
+        json!({ "message": FIRST_TASK, "fork_context": false }),
+    )
+    .await;
+    // The worker's inference request never returns, so its turn stays running until interrupted.
+    mount_response_once_match(
+        &server,
+        worker_matcher(FIRST_TASK, "call-first"),
+        sse_response(sse_completed("worker-stalled")).set_delay(STALLED_RESPONSE),
+    )
+    .await;
+
+    let test = v1_builder().build(&server).await?;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    test.submit_text_turn(FIRST_PROMPT).await?;
+    let worker_id = created_thread(&mut created).await;
+    let worker = test.thread_manager.get_thread(worker_id).await?;
+    wait_for_event(worker.as_ref(), |event| {
+        matches!(event, EventMsg::TurnStarted(_))
+    })
+    .await;
+    assert_eq!(worker.agent_status().await, AgentStatus::Running);
+
+    worker.submit(Op::Interrupt).await?;
+    let outcome = join_bounded(&test, worker_id, &CancellationToken::new()).await;
+    assert!(
+        matches!(outcome, JoinOutcome::Interrupted { .. }),
+        "unexpected join outcome for an interrupted worker: {outcome:?}"
+    );
+    assert_eq!(outcome.answer(), None);
+
+    assert_eq!(
+        release_bounded(&test, worker_id).await,
+        WorkerRelease::Stopped {
+            thread_id: worker_id
+        }
+    );
+    assert!(
+        test.thread_manager.get_thread(worker_id).await.is_err(),
+        "release must unload the interrupted worker"
+    );
+
+    Ok(())
+}
+
+/// Cancelling the join stops waiting and stops the worker, so a serial batch cannot leave an
+/// unowned worker running. A still-running child has no terminal status, so the outcome is
+/// explicitly uncertain rather than a fabricated completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serial_local_join_cancellation_stops_waiting_on_a_running_worker() -> Result<()> {
+    let server = start_mock_server().await;
+    mount_parent_spawn_turn(
+        &server,
+        FIRST_PROMPT,
+        "call-first",
+        V1_NAMESPACE,
+        json!({ "message": FIRST_TASK, "fork_context": false }),
+    )
+    .await;
+    mount_response_once_match(
+        &server,
+        worker_matcher(FIRST_TASK, "call-first"),
+        sse_response(sse_completed("worker-stalled")).set_delay(STALLED_RESPONSE),
+    )
+    .await;
+
+    let test = v1_builder().build(&server).await?;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    test.submit_text_turn(FIRST_PROMPT).await?;
+    let worker_id = created_thread(&mut created).await;
+    let worker = test.thread_manager.get_thread(worker_id).await?;
+    wait_for_event(worker.as_ref(), |event| {
+        matches!(event, EventMsg::TurnStarted(_))
+    })
+    .await;
+
+    let cancel = CancellationToken::new();
+    let joining = join_bounded(&test, worker_id, &cancel);
+    tokio::pin!(joining);
+    let outcome = tokio::select! {
+        biased;
+        outcome = &mut joining => outcome,
+        _ = tokio::time::sleep(Duration::from_secs(/*secs*/ 1)) => {
+            cancel.cancel();
+            joining.await
+        }
+    };
+    // Pinned: a child that was still *running* when the join was cancelled has no terminal
+    // status, so the only honest report is `Uncertain` naming the status it was last seen in. A
+    // regression that reports `Interrupted` here would claim the aborted turn had unwound when it
+    // had not, which is exactly what the batch must not treat as a settled worker.
+    assert!(
+        matches!(
+            &outcome,
+            JoinOutcome::Uncertain { thread_id, last_status: Some(AgentStatus::Running) }
+                if *thread_id == worker_id
+        ),
+        "a cancelled join on a running worker must report Uncertain(Running): {outcome:?}"
+    );
+    assert_eq!(outcome.answer(), None);
+    assert!(
+        test.thread_manager.get_thread(worker_id).await.is_err(),
+        "a cancelled join must not leave the worker loaded"
+    );
+    assert_eq!(
+        test.thread_manager.list_thread_ids().await,
+        vec![test.session_configured.thread_id]
+    );
+
+    Ok(())
+}

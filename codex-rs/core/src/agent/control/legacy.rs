@@ -14,7 +14,9 @@ impl LocalAgentControl {
         self.shutdown_live_thread(&state, &thread).await
     }
 
-    async fn shutdown_live_thread(
+    /// Stops one live runtime and frees its registration, residency and execution slot.
+    /// Joining a settled worker uses this as its release; see `control/join.rs`.
+    pub(super) async fn shutdown_live_thread(
         &self,
         state: &ThreadManagerState,
         thread: &Arc<CodexThread>,
@@ -65,7 +67,7 @@ impl LocalAgentControl {
         result
     }
 
-    fn release_agent_registration(&self, agent_id: ThreadId) {
+    pub(super) fn release_agent_registration(&self, agent_id: ThreadId) {
         self.runtime.registry.release_spawned_thread(agent_id);
         self.runtime.mailboxes.remove(agent_id);
     }

@@ -1,6 +1,8 @@
 use crate::WithTurnExtensionData;
 use crate::agent::AgentStatus;
 use crate::agent::api::AgentControl;
+use crate::agent::control::JoinOutcome;
+use crate::agent::control::WorkerRelease;
 use crate::config::ConstraintResult;
 use crate::context::ContextualUserFragment;
 use crate::context::GuardianReviewEvidence;
@@ -1224,6 +1226,41 @@ impl CodexThread {
     /// Returns whether the runtime has published its shutdown status.
     pub fn has_shutdown_status(&self) -> bool {
         matches!(*self.io.agent_status.borrow(), AgentStatus::Shutdown)
+    }
+
+    /// Waits for one child task in this thread's agent tree to settle and returns its captured
+    /// outcome, including the child's final answer text before any teardown.
+    ///
+    /// This is the join primitive for serial subagent scheduling: it registers before the child
+    /// can finish, holds no residency pin and no registry, mailbox or tool-dispatch guard, and
+    /// bounds every path that cannot observe a terminal status. Callers that only want to stop
+    /// waiting cancel `cancel`; that requests the child's termination and reports
+    /// `JoinOutcome::Uncertain` rather than inventing a result.
+    pub async fn join_agent_task(
+        &self,
+        agent_id: ThreadId,
+        cancel: &CancellationToken,
+    ) -> JoinOutcome {
+        self.local_agent_control()
+            .join_agent(agent_id, cancel)
+            .await
+    }
+
+    /// Frees the capacity one joined worker still holds: the V1 registration slot, V2 residency
+    /// and the V2 execution guard. It shuts the runtime down without writing
+    /// `ThreadSpawnEdgeStatus::Closed`, so the worker remains resumable; permanent close stays a
+    /// separate operation.
+    pub async fn release_agent_worker(&self, agent_id: ThreadId) -> CodexResult<WorkerRelease> {
+        self.local_agent_control()
+            .release_worker_capacity(agent_id)
+            .await
+    }
+
+    fn local_agent_control(&self) -> crate::agent::control::LocalAgentControl {
+        self.session
+            .services
+            .local_agent_runtime
+            .control(self.session.session_id())
     }
 
     /// Returns whether realtime history requires a reload before this thread can accept new input.
