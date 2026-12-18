@@ -7,6 +7,7 @@ use crate::agents_md::LoadedAgentsMd;
 use crate::config::TokenBudgetConfig;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::realtime_conversation::RealtimeConversationSnapshot;
+use crate::session::serial_batch::SerialBatch;
 use crate::session::step_settings::ResolvedStepSettings;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_context::TurnEnvironment;
@@ -80,9 +81,33 @@ pub(crate) struct StepContext {
     pub(crate) tool_router: Arc<ToolRouter>,
     /// The canonical AGENTS.md value observed with this environment snapshot.
     pub(crate) loaded_agents_md: Option<Arc<LoadedAgentsMd>>,
+    /// `agents.subagent_execution_mode = "serial_local"` only: the deferred tool batch and the
+    /// spawn-publish sink for this sampling attempt. `None` keeps ordinary eager dispatch.
+    ///
+    /// Attempt-scoped on purpose. `StepContext` is `Clone` and is rebuilt for every attempt of
+    /// `run_sampling_request`, so a batch (and the child IDs published into it) can never carry a
+    /// stale child over to a retried attempt and resolve it against the wrong call ID.
+    pub(crate) serial_batch: Option<Arc<SerialBatch>>,
 }
 
 impl StepContext {
+    /// Whether this attempt defers its direct tool calls for a foreground drain. Every
+    /// serial-local change in the shared dispatch path is gated on this, so an ordinary session
+    /// never reaches serial code at all.
+    pub(crate) fn serial_local(&self) -> bool {
+        self.serial_batch.is_some()
+    }
+
+    /// The namespace this turn's runtime registers its collaboration tools under.
+    pub(crate) fn collaboration_namespace(&self) -> &str {
+        self.turn
+            .config
+            .multi_agent_v2
+            .tool_namespace
+            .as_deref()
+            .unwrap_or(crate::config::DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE)
+    }
+
     pub(super) fn persistent_turn_budget(&self) -> Option<&PersistentTurnBudget> {
         if self.turn.root_capabilities_restricted
             || self.settings.effective_reasoning_effort() != Some(ReasoningEffort::Persistent)

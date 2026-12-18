@@ -300,6 +300,7 @@ mod review;
 mod rollout_budget;
 mod rollout_reconstruction;
 mod sampling_interrupt;
+pub(crate) mod serial_batch;
 mod worker_stop;
 pub(crate) use sampling_interrupt::SamplingInterrupt;
 pub(crate) mod command_approval;
@@ -4029,6 +4030,9 @@ impl Session {
                 retry_reason: None,
                 network_approval_context: None,
             };
+            // Gate G11: this route reaches the reviewer without going through
+            // `request_reviewer_approval`, so mark the wait here; see that function.
+            let _approval_wait = serial_batch::note_approval_wait(self.thread_id);
             let decision = tokio::select! {
                 biased;
                 _ = cancellation_token.cancelled() => return None,
@@ -5335,6 +5339,8 @@ impl Session {
             mcp,
             tool_router,
             loaded_agents_md,
+            // Preparation has no response to defer; only a sampling attempt owns a batch.
+            serial_batch: None,
         });
         if let Some(id) = preparation_id {
             step.extension_data.insert(PreparationId(id));

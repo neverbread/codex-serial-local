@@ -35,6 +35,7 @@ use crate::hook_runtime::run_turn_interrupt_hooks;
 use crate::session::InputQueueEntry;
 use crate::session::SamplingInterrupt;
 use crate::session::TurnInput;
+use crate::session::serial_batch::settle_interrupted_serial_batch;
 use crate::session::session::Session;
 use crate::session::turn::McpStartupRequirements;
 use crate::session::turn::record_delivered_additional_context;
@@ -1401,6 +1402,14 @@ impl Session {
                 .turn_timing_state
                 .invalidate_critical_path(&[reason]);
         }
+
+        // `agents.subagent_execution_mode = "serial_local"` only: a serial drain records every call
+        // of a response before it dispatches any of them, so a task that died inside the drain -
+        // aborted at the grace above, panicked, or cancelled at an await - can leave recorded
+        // `function_call`s with no output. Answer them from here, before the terminal event and
+        // before anything can build a request from this history, and free any worker capacity that
+        // release never finished. A no-op for every other session.
+        settle_interrupted_serial_batch(self, &task.turn_context).await;
 
         if let Err(error) = self
             .record_pending_initial_input(&task.turn_context, turn_state, Some(&reason))

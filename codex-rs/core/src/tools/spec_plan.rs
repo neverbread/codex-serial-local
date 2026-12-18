@@ -1938,6 +1938,11 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                                 .multi_agent_v2
                                 .usage_hint_text
                                 .clone(),
+                            // Under serial_local the foreground drain joins this worker and merges
+                            // its settled result into this call's own output, so the advertised tool
+                            // has to say so; native runs keep the existing description and schema.
+                            serial_local: turn_context.config.subagent_execution_mode
+                                == codex_config::config_toml::SubagentExecutionMode::SerialLocal,
                         },
                         description("spawn_agent").map(str::to_owned),
                     ),
@@ -2044,6 +2049,10 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                     expose_environment_ids: false,
                     expose_service_tier,
                     usage_hint_text: turn_context.config.multi_agent_v2.usage_hint_text.clone(),
+                    // Same reason as the V2 handler: under serial_local this call's output carries
+                    // the joined worker's status and bounded answer.
+                    serial_local: turn_context.config.subagent_execution_mode
+                        == codex_config::config_toml::SubagentExecutionMode::SerialLocal,
                 }),
                 exposure,
             );

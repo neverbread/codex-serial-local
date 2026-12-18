@@ -1,5 +1,6 @@
 use crate::agent::child_config::MAX_SPAWN_AGENT_MODEL_OVERRIDES;
 use crate::agent::child_config::model_supports_multi_agent_backend;
+use crate::session::serial_batch::MAX_WORKER_ANSWER_CHARS;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_tools::JsonSchema;
@@ -22,6 +23,13 @@ const SPAWN_AGENT_TYPE_OVERRIDE_DESCRIPTION_V1: &str = "Agent type override for 
 const SPAWN_AGENT_MODEL_OVERRIDE_DESCRIPTION: &str =
     "Model override for the new agent. Omit unless an explicit override is needed.";
 const MAX_REASONING_EFFORT_CHARS_IN_SPAWN_AGENT_DESCRIPTION: usize = 64;
+/// Appended to the spawn description only under `agents.subagent_execution_mode = "serial_local"`,
+/// where this tool's own contract differs from the native one: the call is not launched eagerly, and
+/// its output carries the settled result rather than only the spawn acknowledgment. The default
+/// (`"native"`) description is untouched.
+const SPAWN_AGENT_SERIAL_LOCAL_GUIDANCE: &str = "
+
+Serial subagent execution is enabled: the spawn calls in one response start one at a time, in the order you emit them, and each call returns only after its sub-agent settles. That output keeps the sub-agent's identity fields and adds `status`, the bounded final `answer`, and `answer_truncated`. A spawn from this response is already joined by the time you read its output, so `wait_agent` is only useful for a sub-agent spawned in an earlier response.";
 
 #[derive(Debug, Clone)]
 pub struct SpawnAgentToolOptions {
@@ -36,6 +44,11 @@ pub struct SpawnAgentToolOptions {
     pub model_catalog_in_context: bool,
     pub hide_model_catalog_in_context: bool,
     pub usage_hint_text: Option<String>,
+    /// `agents.subagent_execution_mode = "serial_local"`: this call is deferred to the turn-level
+    /// drain, which joins the worker and merges its settled result into this call's own output. The
+    /// description and output schema say so only when this is set, so the default native tool stays
+    /// byte-identical.
+    pub serial_local: bool,
 }
 
 impl Default for SpawnAgentToolOptions {
@@ -52,6 +65,7 @@ impl Default for SpawnAgentToolOptions {
             model_catalog_in_context: false,
             hide_model_catalog_in_context: false,
             usage_hint_text: None,
+            serial_local: false,
         }
     }
 }
@@ -93,25 +107,29 @@ pub fn create_spawn_agent_tool_v1(options: SpawnAgentToolOptions) -> ToolSpec {
         properties.insert("service_tier".to_string(), spawn_service_tier_schema());
     }
 
+    let mut description = spawn_agent_tool_description(
+        available_models_description.as_deref(),
+        options.model_catalog_in_context,
+        (!options.hide_agent_type_model_reasoning && !options.hide_model_catalog_in_context)
+            .then_some(SPAWN_AGENT_MODEL_CATALOG_GUIDANCE),
+        inherited_model_guidance,
+        return_value_description,
+        options.usage_hint_text,
+    );
+    if options.serial_local {
+        description.push_str(SPAWN_AGENT_SERIAL_LOCAL_GUIDANCE);
+    }
+
     ToolSpec::Namespace(ResponsesApiNamespace {
         name: MULTI_AGENT_V1_NAMESPACE.to_string(),
         description: MULTI_AGENT_V1_NAMESPACE_DESCRIPTION.to_string(),
         tools: vec![ResponsesApiNamespaceTool::Function(ResponsesApiTool {
             name: "spawn_agent".to_string(),
-            description: spawn_agent_tool_description(
-                available_models_description.as_deref(),
-                options.model_catalog_in_context,
-                (!options.hide_agent_type_model_reasoning
-                    && !options.hide_model_catalog_in_context)
-                    .then_some(SPAWN_AGENT_MODEL_CATALOG_GUIDANCE),
-                inherited_model_guidance,
-                return_value_description,
-                options.usage_hint_text,
-            ),
+            description,
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(properties, /*required*/ None, Some(false.into())),
-            output_schema: Some(spawn_agent_output_schema_v1().into()),
+            output_schema: Some(spawn_agent_output_schema_v1(options.serial_local).into()),
         })],
     })
 }
@@ -160,17 +178,22 @@ pub fn create_spawn_agent_tool_v2(
         )),
     );
 
+    let mut description = spawn_agent_tool_description_v2(
+        available_models_description.as_deref(),
+        options.model_catalog_in_context,
+        (options.expose_spawn_agent_model_overrides && !options.hide_model_catalog_in_context)
+            .then_some(SPAWN_AGENT_MODEL_CATALOG_GUIDANCE),
+        inherited_model_guidance,
+        options.usage_hint_text,
+        description_override,
+    );
+    if options.serial_local {
+        description.push_str(SPAWN_AGENT_SERIAL_LOCAL_GUIDANCE);
+    }
+
     ToolSpec::Function(ResponsesApiTool {
         name: "spawn_agent".to_string(),
-        description: spawn_agent_tool_description_v2(
-            available_models_description.as_deref(),
-            options.model_catalog_in_context,
-            (options.expose_spawn_agent_model_overrides && !options.hide_model_catalog_in_context)
-                .then_some(SPAWN_AGENT_MODEL_CATALOG_GUIDANCE),
-            inherited_model_guidance,
-            options.usage_hint_text,
-            description_override,
-        ),
+        description,
         strict: false,
         defer_loading: None,
         parameters: JsonSchema::object(
@@ -179,7 +202,11 @@ pub fn create_spawn_agent_tool_v2(
             Some(false.into()),
         ),
         output_schema: Some(
-            spawn_agent_output_schema_v2(options.hide_agent_type_model_reasoning).into(),
+            spawn_agent_output_schema_v2(
+                options.hide_agent_type_model_reasoning,
+                options.serial_local,
+            )
+            .into(),
         ),
     })
 }
@@ -451,8 +478,8 @@ fn agent_status_output_schema() -> Value {
     })
 }
 
-fn spawn_agent_output_schema_v1() -> Value {
-    json!({
+fn spawn_agent_output_schema_v1(serial_local: bool) -> Value {
+    let schema = json!({
         "type": "object",
         "properties": {
             "agent_id": {
@@ -466,39 +493,94 @@ fn spawn_agent_output_schema_v1() -> Value {
         },
         "required": ["agent_id", "nickname"],
         "additionalProperties": false
-    })
+    });
+    serial_join_output_schema(schema, serial_local)
 }
 
-fn spawn_agent_output_schema_v2(hide_agent_metadata: bool) -> Value {
+fn spawn_agent_output_schema_v2(hide_agent_metadata: bool, serial_local: bool) -> Value {
     if hide_agent_metadata {
-        return json!({
+        return serial_join_output_schema(
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_name": {
+                        "type": "string",
+                        "description": "Canonical task name for the spawned agent."
+                    }
+                },
+                "required": ["task_name"],
+                "additionalProperties": false
+            }),
+            serial_local,
+        );
+    }
+
+    serial_join_output_schema(
+        json!({
             "type": "object",
             "properties": {
                 "task_name": {
                     "type": "string",
                     "description": "Canonical task name for the spawned agent."
+                },
+                "nickname": {
+                    "type": ["string", "null"],
+                    "description": "User-facing nickname for the spawned agent when available."
                 }
             },
-            "required": ["task_name"],
+            "required": ["task_name", "nickname"],
             "additionalProperties": false
-        });
-    }
+        }),
+        serial_local,
+    )
+}
 
-    json!({
-        "type": "object",
-        "properties": {
-            "task_name": {
+/// The fields the foreground drain adds to a joined worker's output under
+/// `agents.subagent_execution_mode = "serial_local"`, on top of the identity fields the spawn
+/// handler already returns. They are additions only: nothing a native run reported is dropped, and a
+/// run that hides agent metadata stays hidden.
+///
+/// `answer` and `answer_truncated` are absent unless the worker produced one, and `error` is absent
+/// unless it errored, so none of the three is required; `status` is always written.
+fn serial_join_output_schema(mut schema: Value, serial_local: bool) -> Value {
+    if !serial_local {
+        return schema;
+    }
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert(
+            "status".to_string(),
+            json!({
                 "type": "string",
-                "description": "Canonical task name for the spawned agent."
-            },
-            "nickname": {
-                "type": ["string", "null"],
-                "description": "User-facing nickname for the spawned agent when available."
-            }
-        },
-        "required": ["task_name", "nickname"],
-        "additionalProperties": false
-    })
+                "enum": ["completed", "errored", "interrupted", "shutdown", "not found", "uncertain"],
+                "description": "How the joined sub-agent settled. The call returns only once it has settled."
+            }),
+        );
+        properties.insert(
+            "answer".to_string(),
+            json!({
+                "type": "string",
+                "description": format!("The sub-agent's final answer, bounded to {MAX_WORKER_ANSWER_CHARS} characters. Absent when the sub-agent produced none.")
+            }),
+        );
+        properties.insert(
+            "answer_truncated".to_string(),
+            json!({
+                "type": "boolean",
+                "description": "True when `answer` was cut at the character bound; the full answer is not otherwise recoverable from this call."
+            }),
+        );
+        properties.insert(
+            "error".to_string(),
+            json!({
+                "type": "string",
+                "description": "Failure detail, present only when `status` is \"errored\"."
+            }),
+        );
+    }
+    if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+        required.push(json!("status"));
+    }
+    schema
 }
 
 fn send_input_output_schema() -> Value {

@@ -162,6 +162,17 @@ async fn handle_spawn_agent(
     let agent_snapshot = spawned.config;
     let new_agent_path = spawned.task_name;
     let new_thread_id = spawned_agent.thread_id;
+    // Serial-local: same publish as the V1 handler, keyed to the entry the drain is dispatching.
+    if let Some(batch) = step_context.serial_batch.as_ref() {
+        batch.register_child(new_thread_id);
+        // The drain delivers this worker's result to the model as the call's own output, so the
+        // native completion mail would duplicate it - and would abort the rest of the batch that
+        // is waiting behind this worker. Marked here, before the child's first turn can end.
+        session
+            .services
+            .local_agent_runtime
+            .mark_serial_worker(new_thread_id);
+    }
     let agent_status = spawned_agent.status;
     let nickname = agent_snapshot
         .session_source

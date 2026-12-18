@@ -348,6 +348,7 @@ impl StepContext {
                 &[],
             )),
             loaded_agents_md: None,
+            serial_batch: None,
         })
     }
 
@@ -7081,6 +7082,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         conversation: Arc::new(RealtimeConversationManager::new()),
         realtime_history: None,
         active_turn: Mutex::new(None),
+        serial_batches: std::sync::Mutex::new(Vec::new()),
         async_hook_results,
         input_queue: super::input_queue::InputQueue::new(),
         services,
@@ -9390,6 +9392,7 @@ where
         conversation: Arc::new(RealtimeConversationManager::new()),
         realtime_history: None,
         active_turn: Mutex::new(None),
+        serial_batches: std::sync::Mutex::new(Vec::new()),
         async_hook_results,
         input_queue: super::input_queue::InputQueue::new(),
         services,

@@ -27,6 +27,7 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_rollout_trace::ThreadTraceContext;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -242,6 +243,21 @@ pub(crate) struct LocalAgentRuntime {
     pub(super) residency: Arc<V2Residency>,
     pub(super) unconfirmed_results: Arc<AtomicUsize>,
     pub(super) mailboxes: Arc<super::mailbox::Mailboxes>,
+    /// Children launched by a `serial_local` foreground batch, by thread id.
+    ///
+    /// Their terminal result is delivered to the parent exactly once, as the bounded output the
+    /// drain records under the original call id. The native completion mail would be a second copy
+    /// of the same result in the parent's context, and while a batch is draining it would also be
+    /// the mailbox traffic that aborts the batch's own remaining calls. Membership lives here, on
+    /// the tree rather than on the step, because the notification arrives from the child's turn
+    /// machinery, which has no view of the parent's batch, and it is set at spawn time so a child
+    /// that finishes before the join exists is covered too. Unrelated agents - a native-mode
+    /// worker, another session, a delegate - are not in this set and keep their notifications.
+    ///
+    /// Entries are never removed: thread ids are never reused, and dropping one at release would
+    /// reopen the duplicate-mail window for a child whose terminal turn lands right as it is shut
+    /// down. The set is bounded by the number of subagents this tree ever spawns.
+    pub(super) serial_workers: Arc<Mutex<HashSet<ThreadId>>>,
     /// Shared by every session in this tree, including private delegates.
     pub(crate) shutdown: CancellationToken,
     shutdown_state: Arc<AgentTreeShutdownState>,
@@ -260,6 +276,7 @@ impl LocalAgentRuntime {
             residency: Arc::default(),
             unconfirmed_results: Arc::default(),
             mailboxes: Arc::default(),
+            serial_workers: Arc::default(),
             shutdown: CancellationToken::new(),
             shutdown_state: Arc::default(),
             agent_execution_limiter: Arc::default(),
@@ -309,6 +326,23 @@ impl LocalAgentRuntime {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .tree_id
+    }
+
+    /// Records that `thread_id` is a worker of a `serial_local` foreground batch. Called by the
+    /// spawn handlers at the moment the child exists, before its first turn can end.
+    pub(crate) fn mark_serial_worker(&self, thread_id: ThreadId) {
+        self.serial_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(thread_id);
+    }
+
+    /// Whether this child's result is owned by a serial batch's tool output.
+    pub(crate) fn is_serial_worker(&self, thread_id: ThreadId) -> bool {
+        self.serial_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&thread_id)
     }
 
     /// Bind local startup to the same tree state with this session's identity.

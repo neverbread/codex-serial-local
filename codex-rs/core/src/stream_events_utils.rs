@@ -1,5 +1,6 @@
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use codex_extension_api::ExtensionData;
 use codex_history::CodexHarnessMetadata;
@@ -13,6 +14,9 @@ use tokio_util::sync::CancellationToken;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::function_tool::FunctionCallError;
 use crate::parse_turn_item;
+use crate::session::serial_batch::DeferredInvoke;
+use crate::session::serial_batch::DeferredToolCall;
+use crate::session::serial_batch::deferred_kind;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
@@ -394,6 +398,13 @@ pub(crate) async fn handle_output_item_done(
 
             let cancellation_token = ctx.cancellation_token.child_token();
             let runtime = ctx.tool_runtime.clone();
+            // Serial-local deferral needs the call identity and the per-call scope after the
+            // closure below has taken ownership of them, so they are cloned here. The clone only
+            // happens in serial mode; an ordinary session never pays for it and never looks at it.
+            let deferred = ctx
+                .step_context
+                .serial_local()
+                .then(|| (call.clone(), cancellation_token.clone()));
             let dispatch = |allowed: bool| -> InFlightFuture<'static> {
                 if allowed && !cancellation_token.is_cancelled() {
                     Box::pin(runtime.handle_tool_call(call, cancellation_token))
@@ -404,28 +415,140 @@ pub(crate) async fn handle_output_item_done(
                     )))
                 }
             };
-            // Steer acceptance appends input under this lock. A buffered request
-            // loses admission if the user steered while its response was settling.
-            output.tool_future = Some(
-                if ctx.step_context.turn.config.response_process_mode
-                    == codex_config::config_toml::ResponseProcessMode::AfterCompleteResponse
-                    && let Some(preempt) = &ctx.step_context.preempt
-                {
-                    if let Some(state) = ctx
-                        .sess
-                        .input_queue
-                        .turn_state_for_sub_id(&ctx.sess.active_turn, &ctx.step_context.turn.sub_id)
-                        .await
+            match ctx.step_context.serial_batch.as_deref() {
+                Some(batch) => {
+                    // Serial-local: build the dispatch closure and queue it. Calling
+                    // `handle_tool_call` here would reserve the call ID, run the observers and
+                    // spawn the handler task, which is what makes child threads exist, so deferral
+                    // has to stop construction rather than polling.
+                    //
+                    // The admission decision is still taken under the same turn-state lock, but
+                    // nothing is constructed under it: the queued closure is only built at the head
+                    // of the drain, which re-checks admission and cancellation for that entry.
+                    let (call, cancel) = deferred.expect("serial_local records the call it defers");
+                    let call_id = call.call_id.clone();
+                    let kind = deferred_kind(
+                        &call.tool_name,
+                        ctx.step_context.turn.multi_agent_version,
+                        ctx.step_context.collaboration_namespace(),
+                        ctx.step_context
+                            .tool_router
+                            .registered_tool(&call.tool_name)
+                            .is_some(),
+                    );
+                    let admitted = if ctx.step_context.turn.config.response_process_mode
+                        == codex_config::config_toml::ResponseProcessMode::AfterCompleteResponse
+                        && let Some(preempt) = &ctx.step_context.preempt
                     {
-                        let state = state.lock().await;
-                        dispatch(!state.pending_input.has_user_input() && !preempt.is_cancelled())
+                        if let Some(state) = ctx
+                            .sess
+                            .input_queue
+                            .turn_state_for_sub_id(
+                                &ctx.sess.active_turn,
+                                &ctx.step_context.turn.sub_id,
+                            )
+                            .await
+                        {
+                            let state = state.lock().await;
+                            !state.pending_input.has_user_input() && !preempt.is_cancelled()
+                        } else {
+                            false
+                        }
                     } else {
-                        dispatch(false)
+                        true
+                    };
+                    // The closure goes to the entry through a one-shot slot so that a batch which
+                    // sealed before this call arrived can still dispatch it the ordinary way
+                    // instead of leaving a recorded call with no output.
+                    let slot: Arc<Mutex<Option<DeferredInvoke>>> =
+                        Arc::new(Mutex::new(Some(Box::new(dispatch))));
+                    let queued = batch.push(batch.mail_draining(), {
+                        let slot = Arc::clone(&slot);
+                        move |ordinal, mail_blocked| DeferredToolCall {
+                            ordinal,
+                            call,
+                            kind,
+                            cancel,
+                            invoke: slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()
+                                .expect("one dispatch closure per deferred call"),
+                            child_slot: Arc::new(Mutex::new(None)),
+                            mail_blocked,
+                        }
+                    });
+                    if queued {
+                        tracing::debug!(
+                            thread_id = %ctx.sess.thread_id,
+                            call_id = %call_id,
+                            queued = batch.len(),
+                            "serial-local: deferred tool call to the foreground drain"
+                        );
+                    } else {
+                        // `push` documents this as the caller's contract: a call that arrives after
+                        // the seal belongs to no batch, so it runs through the ordinary path and
+                        // keeps exactly one bounded output. Dropping it would leave the recorded
+                        // `function_call` in history with nothing to answer it.
+                        tracing::error!(
+                            thread_id = %ctx.sess.thread_id,
+                            call_id = %call_id,
+                            "serial batch sealed before this call arrived; dispatching it now"
+                        );
+                        match slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take()
+                        {
+                            Some(invoke) => output.tool_future = Some(invoke(admitted)),
+                            None => tracing::error!(
+                                thread_id = %ctx.sess.thread_id,
+                                call_id = %call_id,
+                                "serial batch took the dispatch closure and refused the call; \
+                                 this call has no output"
+                            ),
+                        }
                     }
-                } else {
-                    dispatch(true)
-                },
-            );
+                }
+                None => {
+                    // Steer acceptance appends input under this lock. A buffered request
+                    // loses admission if the user steered while its response was settling.
+                    //
+                    // `dispatch` does not merely build a future: `handle_tool_call` reserves the
+                    // call ID, runs the lifecycle observers and spawns the handler task while this
+                    // guard is held, so the check below and the commitment of that decision are
+                    // one step. Dropping the guard first would let a steer land between them and
+                    // admit a call the turn had already refused. This is HEAD's ordering and the
+                    // serial arm above is the only place that changes it, because there nothing is
+                    // constructed at all.
+                    output.tool_future = Some(
+                        if ctx.step_context.turn.config.response_process_mode
+                            == codex_config::config_toml::ResponseProcessMode::AfterCompleteResponse
+                            && let Some(preempt) = &ctx.step_context.preempt
+                        {
+                            if let Some(state) = ctx
+                                .sess
+                                .input_queue
+                                .turn_state_for_sub_id(
+                                    &ctx.sess.active_turn,
+                                    &ctx.step_context.turn.sub_id,
+                                )
+                                .await
+                            {
+                                let state = state.lock().await;
+                                dispatch(
+                                    !state.pending_input.has_user_input()
+                                        && !preempt.is_cancelled(),
+                                )
+                            } else {
+                                dispatch(false)
+                            }
+                        } else {
+                            dispatch(true)
+                        },
+                    );
+                }
+            }
 
             output.needs_follow_up = true;
         }

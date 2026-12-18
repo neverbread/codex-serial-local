@@ -127,6 +127,11 @@ pub(crate) struct Session {
     pub(crate) conversation: Arc<RealtimeConversationManager>,
     pub(crate) realtime_history: Option<Mutex<crate::realtime_history::RealtimeHistoryState>>,
     pub(crate) active_turn: Mutex<Option<ActiveTurn>>,
+    /// `agents.subagent_execution_mode = "serial_local"` only: batches whose recorded calls are not
+    /// all in history yet, kept by the session so a turn task that died mid-drain cannot take them
+    /// with it. Empty for ordinary sessions; see `session::serial_batch`.
+    pub(crate) serial_batches:
+        std::sync::Mutex<Vec<Arc<crate::session::serial_batch::SerialBatch>>>,
     pub(crate) async_hook_results: async_channel::Receiver<HookCompletedEvent>,
     pub(crate) input_queue: InputQueue,
     pub(crate) services: SessionServices,
@@ -2091,6 +2096,13 @@ impl Session {
             )
             .with_budget_policy(budget_policy.clone())
             .with_executed_tool_calls(executed_tool_calls.clone())
+            // Gate G9: in "serial_local" every generation this session starts goes through
+            // the process-wide one-per-service gate. Child sessions and Guardian reviewers
+            // build their own `ModelClient` here, so the flag has to be set where the client
+            // is built; the gate they reach is shared, not per client.
+            .with_serial_generation_gate(
+                config.subagent_execution_mode == codex_config::config_toml::SubagentExecutionMode::SerialLocal,
+            )
             .with_restored_history(matches!(
                 &initial_history,
                 InitialHistory::Resumed(_) | InitialHistory::Forked(_)
@@ -2250,6 +2262,7 @@ impl Session {
                     && services.live_thread.is_some())
                 .then(|| Mutex::new(crate::realtime_history::RealtimeHistoryState::default())),
                 active_turn: Mutex::new(None),
+                serial_batches: std::sync::Mutex::new(Vec::new()),
                 async_hook_results,
                 input_queue: InputQueue::with_controller(
                     thread_id,

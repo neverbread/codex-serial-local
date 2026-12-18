@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::agent::control::JoinOutcome;
 use crate::client::ModelClientSession;
 use crate::client::SamplingOptions;
 use crate::client_common::Prompt;
@@ -56,6 +57,10 @@ use crate::session::TurnInput;
 use crate::session::daemon_recovery::RecordedTurnInput;
 use crate::session::input_queue::PendingInputInFlight;
 use crate::session::sampling_interrupt::SamplingInterrupt;
+use crate::session::serial_batch::DeferredKind;
+use crate::session::serial_batch::SerialBatch;
+use crate::session::serial_batch::serial_service_label;
+use crate::session::serial_batch::worker_result_output;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
@@ -103,6 +108,7 @@ use codex_history::ResponseItemEnvelope;
 use codex_hooks::SamplingKind;
 use codex_login::CodexAuth;
 use codex_model_provider::RemoteCompactionSupport;
+use codex_protocol::ThreadId;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::ServiceTier;
@@ -2444,11 +2450,30 @@ async fn run_sampling_request(
         let input_item_count = history.raw_items().len();
         // A yielded cell retains its issuing attempt, even when the stream retries
         // with the same step extension data.
+        // Serial-local only: one queue per sampling attempt, so a retry cannot inherit a batch or a
+        // published child from the attempt it replaced. Ordinary mode resolves this to `None`, and
+        // every serial branch downstream is gated on that.
+        let serial_batch = (turn_context.config.subagent_execution_mode
+            == codex_config::config_toml::SubagentExecutionMode::SerialLocal)
+            .then(|| {
+                Arc::new(SerialBatch::new(
+                    sess.thread_id,
+                    serial_service_label(&turn_context.config),
+                    cancellation_token.child_token(),
+                ))
+            });
+        if let Some(batch) = serial_batch.as_ref() {
+            // The session, not just this task, has to be able to reach the batch: a turn task that
+            // is force-aborted mid-drain takes its own stack with it, and every recorded call the
+            // drain had not answered yet would go with it. The abort path closes history from here.
+            sess.register_serial_batch(batch);
+        }
         let sampling_step_context = Arc::new(StepContext {
             sampled_through_sequence: Some(history.input_sequence()),
             native_realtime_origin,
             worker_self_stop: (turn_context.multi_agent_version == MultiAgentVersion::V3)
                 .then(Arc::default),
+            serial_batch,
             ..step_context.as_ref().clone()
         });
         tool_runtime.step_context = Arc::clone(&sampling_step_context);
@@ -3436,6 +3461,407 @@ async fn drain_in_flight(
     }
 }
 
+/// Foreground drain for `agents.subagent_execution_mode = "serial_local"`.
+///
+/// Runs the sealed batch one call at a time in the order the model emitted them and records exactly
+/// one bounded output per original call ID. A spawn launches through native dispatch, then the
+/// child task is joined *outside* this function's dispatch, registry, mailbox and residency
+/// guards, then its capacity is released before the next entry starts. That is what makes a
+/// command between two spawns observe the first child's completion - today all handler tasks are
+/// spawned eagerly, so it does not.
+///
+/// Admission is re-checked before every entry, because the decision was taken when the call
+/// arrived, before the user could steer, before the budget could run out and before the worker
+/// ahead of it could fail. A cancelled or disallowed entry is never invoked: the same closure
+/// produces the native `aborted_before_dispatch` output, so the call still gets exactly one
+/// bounded result and the tool protocol stays intact.
+///
+/// Two properties make that guarantee survive an interruption, and both are load-bearing:
+/// - The batch owns the entries; this function only pops them. `settle_current` closes a call once
+///   its output is in history, and a drain destroyed before that point leaves the remaining calls
+///   reachable, so [`crate::session::serial_batch::settle_interrupted_serial_batch`] can still
+///   answer them from the turn-abort path. A `for entry in entries` loop here would instead own
+///   them, and a forced teardown would take them down with it.
+/// - Once the turn is stopping, the only slow thing in this loop is the worker release, and the
+///   release moves *after* the loop. Interrupt gives the task 100 ms and then hard-aborts it, while
+///   a release is bounded by `TERMINATE_WINDOW` (10 s): releasing inline would put the queued calls'
+///   outputs behind a wait that can outlive the grace, which is exactly the window that history has
+///   to be legal in. Nothing launched from here on, so delaying the release cannot let two workers
+///   share a slot, and the batch still owns the release if this loop never reaches it.
+#[instrument(level = "trace", skip_all, fields(
+    turn_id = %step_context.turn.sub_id,
+    deferred_calls = batch.unsettled(),
+))]
+async fn drain_serial_batch(
+    sess: &Arc<Session>,
+    step_context: &StepContext,
+    batch: &SerialBatch,
+    stream_ok: bool,
+    tool_cancellation: &CancellationToken,
+    cancellation_token: &CancellationToken,
+) {
+    let turn_context = &step_context.turn;
+    let preempt = step_context.preempt.clone().unwrap_or_default();
+    let control = sess.services.local_agent_runtime.control(sess.session_id());
+    // A failed stream never dispatches a partial batch, and a stop admitted while the response was
+    // still streaming is not retracted by the barrier.
+    let mut stop_admission = !stream_ok || batch.stop_admission();
+    while let Some(entry) = batch.pop_entry() {
+        let call_id = entry.call.call_id.to_string();
+        let kind = entry.kind;
+        let child_slot = Arc::clone(&entry.child_slot);
+        let stopping = cancellation_token.is_cancelled()
+            || tool_cancellation.is_cancelled()
+            || preempt.is_cancelled();
+        let stopped = stop_admission || stopping || entry.cancel.is_cancelled();
+        // The mailbox decision was taken at arrival; re-check it now instead of letting an arrival
+        // pre-cancel silently abort a call that is still valid.
+        //
+        // A worker this batch joined can never be what makes this true: its completion mail is
+        // suppressed at the source (`agent/control/completion.rs`), because the drain delivers
+        // that result to the model as this call's own output. Without that suppression a batch
+        // would abort its own remaining entries the moment its first worker finished, since the
+        // mail that finished the worker is exactly what makes the mailbox non-empty here. Only an
+        // unrelated agent, a steer or user input can stop admission this way.
+        let mail_still_pending = !stopped
+            && entry.mail_blocked
+            && sess
+                .input_queue
+                .should_preempt_sampling_for_mail(&sess.active_turn, &turn_context.sub_id)
+                .await;
+        // A response replayed after settlement can already have exhausted the budget. Deny the
+        // entry instead of waiting for a handler that will never start.
+        let budget_exhausted = !stopped && sess.work_budget().is_exhausted();
+        let allowed = !stopped && !mail_still_pending && !budget_exhausted;
+        if mail_still_pending || budget_exhausted {
+            stop_admission = true;
+        }
+        if !allowed {
+            tracing::debug!(
+                conversation.id = %sess.thread_id,
+                turn.id = %turn_context.sub_id,
+                call_id = call_id.as_str(),
+                // The queue's own ordinal: which of this response's calls this is in source order.
+                batch_entry = entry.ordinal,
+                "serial batch: closing deferred call without dispatch"
+            );
+        }
+
+        // `pop_entry` already made this entry the batch's current call, so a spawn that runs now is
+        // attributed to this call ID and no later one, and the call stays reachable from here to the
+        // record below.
+        let dispatched = (entry.invoke)(allowed).await;
+        let mut envelope = match dispatched {
+            Ok(envelope) => envelope,
+            Err(err) => {
+                batch.end_entry(/*skipped*/ !allowed);
+                // Nothing was recorded for this call and nothing will be by this drain. Hand the
+                // call to the batch's ledger rather than losing it: `handle_tool_call` only fails
+                // fatally, which ends the turn, and the abort path then answers the call that is
+                // already sitting in history.
+                batch.abandon_current();
+                // The native drain treats a failed tool future the same way: keep the outputs that
+                // exist and stop launching more work.
+                error_or_panic(format!(
+                    "deferred tool call {call_id} failed during drain: {err}"
+                ));
+                stop_admission = true;
+                continue;
+            }
+        };
+        // The handler's result exists from here on, so the batch holds it before the next await. A
+        // teardown in the join, the release or the record below answers the call with the real
+        // result instead of a stub that would contradict what the handler already did.
+        batch.note_current_output(&envelope);
+
+        if let DeferredKind::Spawn { version } = kind {
+            let child = batch.child_for(&call_id).or_else(|| {
+                *child_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            if let Some(child) = child {
+                *child_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
+                let outcome = join_serial_worker(
+                    &control,
+                    child,
+                    version,
+                    batch,
+                    &call_id,
+                    &preempt,
+                    tool_cancellation,
+                    cancellation_token,
+                )
+                .await;
+                // Decide the release *after* the join: the interrupt that ended this join is exactly
+                // the one that must not be spent inside a `TERMINATE_WINDOW` wait while recorded
+                // calls still have no output.
+                let stopping = cancellation_token.is_cancelled()
+                    || tool_cancellation.is_cancelled()
+                    || preempt.is_cancelled();
+                let release = if stopping {
+                    // The turn is ending and nothing further will launch, so the slot no longer
+                    // gates anything: claim it for the batch and free it once the queued calls are
+                    // answered. Claiming it before the wait is what lets the teardown finish the job
+                    // if this drain is cut short.
+                    batch.note_pending_release(child, &call_id);
+                    tracing::info!(
+                        agent.id = %child,
+                        call_id = call_id.as_str(),
+                        "serial batch: turn stopping, worker release deferred behind the queued calls"
+                    );
+                    None
+                } else {
+                    Some(release_joined_worker(&control, batch, child, &call_id).await)
+                };
+                if matches!(outcome, JoinOutcome::Uncertain { .. }) {
+                    // Lost child state: stop the batch, keep the remaining calls cancelled, and
+                    // name the affected ID. Start no further generation on this batch.
+                    tracing::warn!(
+                        conversation.id = %sess.thread_id,
+                        turn.id = %turn_context.sub_id,
+                        agent.id = %child,
+                        call_id = call_id.as_str(),
+                        "serial batch: worker state is uncertain, batch stops here"
+                    );
+                    stop_admission = true;
+                }
+                // The joined result is composed onto the spawn handler's own output, so the
+                // agent/task identity the model can address later survives alongside the status,
+                // bounded answer and truncation marker.
+                let (mut text, mut success) = worker_result_output(
+                    &call_id,
+                    &outcome,
+                    call_output_text(&envelope).as_deref(),
+                );
+                if let Some(WorkerReleaseState::Leaked(reason)) = &release {
+                    // Capacity may still be held. Say so on the call that caused it and stop the
+                    // batch, instead of handing the next spawn an unexplained capacity error.
+                    stop_admission = true;
+                    success = false;
+                    text.push_str(&format!(
+                        "\nworker capacity was not released: {reason}; the batch stopped before \
+                         the next call"
+                    ));
+                }
+                replace_call_output(&mut envelope, &text, success);
+                // The composed result is now the best thing that exists for this call.
+                batch.note_current_output(&envelope);
+            }
+            // With no child ID the spawn itself failed; the handler already recorded a scoped
+            // error for this call, and independent siblings still run.
+        }
+        batch.end_entry(/*skipped*/ !allowed);
+        // One bounded output per original call ID, in source order, through the same history
+        // machinery the native drain uses - including the memory-mode marking `drain_in_flight`
+        // applies to every envelope, so a worker's answer is treated as external context here too.
+        mark_thread_memory_mode_polluted_if_external_context(
+            sess.as_ref(),
+            turn_context.as_ref(),
+            &envelope.item,
+        )
+        .await;
+        sess.record_step_items(step_context, vec![envelope], tool_cancellation)
+            .await;
+        // Only now may the batch forget this call: history has its one bounded output.
+        batch.settle_current();
+    }
+
+    // Releases this drain deferred so they could not sit between two recorded outputs, plus any a
+    // previous attempt never finished. Still awaited here rather than detached: a slot that is only
+    // "being released" is a slot the next turn's spawn would walk into, and the plan's rule is that
+    // leaked capacity is reported and stops the batch, not quietly retried.
+    for (child, call_id) in batch.take_pending_releases() {
+        if matches!(
+            release_joined_worker(&control, batch, child, &call_id).await,
+            WorkerReleaseState::Leaked(_)
+        ) {
+            tracing::warn!(
+                conversation.id = %sess.thread_id,
+                turn.id = %turn_context.sub_id,
+                agent.id = %child,
+                call_id = call_id.as_str(),
+                "serial batch ended with a worker release that did not finish"
+            );
+        }
+    }
+    if batch.unsettled() == 0 && batch.pending_releases() == 0 {
+        sess.retire_serial_batch(batch);
+    } else {
+        tracing::warn!(
+            conversation.id = %sess.thread_id,
+            turn.id = %turn_context.sub_id,
+            unsettled_calls = batch.unsettled(),
+            unreleased_workers = batch.pending_releases(),
+            "serial batch ended with work outstanding; the session keeps it for the abort path"
+        );
+    }
+}
+
+/// Whether the drain freed a joined worker, or still may be holding its capacity.
+#[derive(Debug)]
+enum WorkerReleaseState {
+    /// The release finished: the runtime stopped, the slot went, or this tree held nothing. Which
+    /// of those it was is logged where the release happened, in `release_joined_worker`.
+    Freed,
+    /// The release failed or did not finish inside the bound. A V1 registry slot or V2 residency
+    /// guard may still be held, which is why the batch stops here instead of spawning into it.
+    Leaked(String),
+}
+
+/// Joins one spawned worker, with every stop path able to cut the wait short.
+///
+/// The join token is a child of the batch's stop scope, so steering, preemption, turn cancellation
+/// and tool cancellation all reach the worker. Cancelling it is what terminates the child:
+/// `join_agent` requests the child's termination when its token fires. The release is a separate
+/// step in the drain, deliberately: it is the one unbounded-ish wait in a batch entry, and putting
+/// it inside the join would hide it behind a function that looks cheap.
+async fn join_serial_worker(
+    control: &crate::agent::control::LocalAgentControl,
+    child: ThreadId,
+    version: MultiAgentVersion,
+    batch: &SerialBatch,
+    call_id: &str,
+    preempt: &CancellationToken,
+    tool_cancellation: &CancellationToken,
+    cancellation_token: &CancellationToken,
+) -> JoinOutcome {
+    // Gate G11: this worker is already attributed to the batch - `register_child` claimed it the
+    // moment the spawn handler had a thread ID, which is before its first model request - and the
+    // entry that owns it retires that attribution when it ends, after this join and release. So a
+    // diagnostic can say "worker 1 running, 2 queued, the running one is parked on an approval"
+    // rather than a bare thread count, and a release that times out still stops attributing.
+    let join_cancel = batch.join_scope();
+    let outcome = tokio::select! {
+        biased;
+        _ = cancellation_token.cancelled() => {
+            join_cancel.cancel();
+            JoinOutcome::Interrupted { thread_id: child }
+        }
+        _ = tool_cancellation.cancelled() => {
+            join_cancel.cancel();
+            JoinOutcome::Interrupted { thread_id: child }
+        }
+        _ = preempt.cancelled() => {
+            join_cancel.cancel();
+            JoinOutcome::Interrupted { thread_id: child }
+        }
+        outcome = control.join_agent(child, &join_cancel) => outcome,
+    };
+    tracing::info!(
+        agent.id = %child,
+        call_id,
+        multi_agent_version = ?version,
+        status = ?outcome.status(),
+        "serial batch: worker joined"
+    );
+    outcome
+}
+
+/// Releases one joined worker under the same bound the join uses for its own teardown wait.
+///
+/// `release_worker_capacity` ends in `thread.wait_until_terminated()`, which waits for the child's
+/// session loop to exit and can outlive a stalled turn. Every later batch entry, the finalization
+/// of the turn and the parent's next request sit behind that wait, so it cannot be open-ended:
+/// `join.rs` already bounds the same call for its own terminate path with `TERMINATE_WINDOW`, and
+/// the drain uses that one bound. A release that fails or times out is a possible leaked V1
+/// registry slot or V2 residency guard, so it is logged at `warn!` with the call it belongs to -
+/// otherwise the next spawn's capacity error has no explanation - and reported to the caller,
+/// which stops the batch rather than walking into that error.
+///
+/// The batch claims the worker before the wait and gives it back only when the wait is known to be
+/// over. That is what makes a release survivable: a drain destroyed inside this `await` leaves the
+/// worker on the batch's list, and the turn-abort teardown releases it there instead of leaking the
+/// slot for the next session to trip over.
+async fn release_joined_worker(
+    control: &crate::agent::control::LocalAgentControl,
+    batch: &SerialBatch,
+    child: ThreadId,
+    call_id: &str,
+) -> WorkerReleaseState {
+    batch.note_pending_release(child, call_id);
+    let state = match tokio::time::timeout(
+        crate::agent::control::TERMINATE_WINDOW,
+        control.release_worker_capacity(child),
+    )
+    .await
+    {
+        Ok(Ok(release)) => {
+            // Which kind of capacity went is worth the log, but the drain itself only needs to know
+            // whether anything may still be held.
+            tracing::debug!(
+                agent.id = %child,
+                call_id,
+                release = ?release,
+                "serial batch: worker capacity released"
+            );
+            WorkerReleaseState::Freed
+        }
+        Ok(Err(err)) => {
+            // A worker another actor already removed reports no capacity; that is not a leak.
+            if matches!(err.details(), CodexErrorDetails::ThreadNotFound(_)) {
+                WorkerReleaseState::Freed
+            } else {
+                tracing::warn!(
+                    agent.id = %child,
+                    call_id,
+                    "serial batch: worker release failed, capacity may still be held: {err}"
+                );
+                WorkerReleaseState::Leaked(format!("{err}"))
+            }
+        }
+        Err(_elapsed) => {
+            tracing::warn!(
+                agent.id = %child,
+                call_id,
+                bound = ?crate::agent::control::TERMINATE_WINDOW,
+                "serial batch: worker release did not finish, capacity may still be held"
+            );
+            WorkerReleaseState::Leaked(format!(
+                "the worker did not stop within {:?}",
+                crate::agent::control::TERMINATE_WINDOW
+            ))
+        }
+    };
+    if matches!(state, WorkerReleaseState::Freed) {
+        batch.retire_pending_release(child);
+        batch.counters().note_worker_released();
+    }
+    state
+}
+
+/// The handler's own output text for a recorded call, used to compose the joined result on top of
+/// it instead of overwriting it.
+fn call_output_text(envelope: &ResponseItemEnvelope) -> Option<String> {
+    match &envelope.item {
+        ResponseItem::FunctionCallOutput { output, .. }
+        | ResponseItem::CustomToolCallOutput { output, .. } => output.body.to_text(),
+        _ => None,
+    }
+}
+
+/// Rewrites a completed call's output in place, so the join result stays the single bounded result
+/// recorded under the original call ID instead of becoming a second output for the same call.
+/// The text it is given is already composed with the handler's own result fields by
+/// `worker_result_output`; this only moves it into the envelope.
+fn replace_call_output(envelope: &mut ResponseItemEnvelope, text: &str, success: bool) {
+    match &mut envelope.item {
+        ResponseItem::FunctionCallOutput { output, .. }
+        | ResponseItem::CustomToolCallOutput { output, .. } => {
+            output.body = FunctionCallOutputBody::Text(text.to_string());
+            output.success = Some(success);
+        }
+        other => {
+            tracing::warn!(
+                item = ?other,
+                "serial batch: spawn returned an unexpected output shape; keeping the handler result"
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = "trace",
     skip_all,
@@ -3670,6 +4096,12 @@ async fn try_run_sampling_request(
             () = tool_cancellation.cancelled(), if interrupt_at_boundary && between_items => break Err(CodexErr::TurnAborted),
             () = tool_cancellation.cancelled(), if interrupt_at_boundary && !stopping_tools => {
                 stopping_tools = true;
+                if let Some(batch) = step_context.serial_batch.as_ref() {
+                    // Deferred calls are not in `in_flight`, so the branch below cannot drive them
+                    // to a settled state: record the decision and let the barrier close each one
+                    // with its own bounded output instead of dispatching it.
+                    batch.note_stop_admission();
+                }
                 continue;
             }
             Some(output) = in_flight.next(), if stopping_tools && !in_flight.is_empty() => {
@@ -3884,9 +4316,16 @@ async fn try_run_sampling_request(
                     cancellation_token: tool_cancellation.child_token(),
                 };
                 if *draining_for_mailbox {
-                    // Retain buffered calls in history, but use the existing pre-dispatch
-                    // cancellation path so they cannot run ahead of the queued mail.
-                    ctx.cancellation_token.cancel();
+                    if let Some(batch) = step_context.serial_batch.as_ref() {
+                        // Serial-local: a pre-cancelled call would be aborted at the barrier with
+                        // no chance to be reconsidered. Record the arrival-time decision and
+                        // re-evaluate it when the batch actually reaches this entry.
+                        batch.record_mail_drain();
+                    } else {
+                        // Retain buffered calls in history, but use the existing pre-dispatch
+                        // cancellation path so they cannot run ahead of the queued mail.
+                        ctx.cancellation_token.cancel();
+                    }
                 }
 
                 let preempt_for_mailbox_mail = match &item {
@@ -4402,7 +4841,23 @@ async fn try_run_sampling_request(
         *unfinished_plan_id = state.plan_item_state.unfinished_id();
     }
 
-    if !in_flight.is_empty() || !completed_tools.is_empty() {
+    // Serial-local: seal the batch at the existing barrier, which already sits after `drop(stream)`
+    // and the sampling guards - the point where this turn's generation has finished and its
+    // transport is gone, which is where a shared inference permit would be handed on (Milestone 4).
+    // An ordinary session never created a batch, so this is `None` and everything below is
+    // unchanged for it.
+    let serial_drain = match step_context.serial_batch.as_ref() {
+        Some(batch) if batch.seal() > 0 => Some(Arc::clone(batch)),
+        Some(batch) => {
+            // This attempt deferred nothing, so the batch owns no call and the session can stop
+            // carrying it. Anything it did record is counted by `seal`, which is why this branch is
+            // the only safe place to let it go.
+            sess.retire_serial_batch(batch);
+            None
+        }
+        None => None,
+    };
+    if !in_flight.is_empty() || !completed_tools.is_empty() || serial_drain.is_some() {
         let _tool_blocking_timing_guard = turn_context
             .turn_timing_state
             .begin_tool_blocking(tool_runtime.batch_timing());
@@ -4412,6 +4867,17 @@ async fn try_run_sampling_request(
             conversation.id = %sess.thread_id,
             turn.id = %turn_context.sub_id,
         );
+        if let Some(batch) = serial_drain {
+            drain_serial_batch(
+                &sess,
+                &step_context,
+                &batch,
+                /*stream_ok*/ outcome.is_ok(),
+                tool_cancellation,
+                &cancellation_token,
+            )
+            .await;
+        }
         let mut outputs = futures::stream::iter(completed_tools).chain(in_flight);
         drain_in_flight(
             &mut outputs,

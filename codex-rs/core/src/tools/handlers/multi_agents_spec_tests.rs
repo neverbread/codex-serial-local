@@ -419,3 +419,144 @@ fn list_agents_tool_status_schema_includes_interrupted() {
         ])
     );
 }
+
+/// Under `agents.subagent_execution_mode = "serial_local"` the call's own output is the joined
+/// worker result, so the advertised schema has to name the fields the drain writes while keeping the
+/// identity fields a follow-up `send_message`/`wait_agent` addresses. A default (`"native"`) run must
+/// advertise none of it.
+#[test]
+fn serial_local_spawn_agent_schema_and_description_describe_the_join() {
+    let options = SpawnAgentToolOptions {
+        agent_type_description: "role help".to_string(),
+        expose_agent_type: true,
+        serial_local: true,
+        ..Default::default()
+    };
+
+    let ToolSpec::Function(ResponsesApiTool {
+        description,
+        output_schema,
+        ..
+    }) = create_spawn_agent_tool_v2(options.clone(), /*description_override*/ None)
+    else {
+        panic!("spawn_agent should be a function tool");
+    };
+    let schema = output_schema.expect("spawn_agent output schema").to_value();
+    for field in [
+        "task_name",
+        "nickname",
+        "status",
+        "answer",
+        "answer_truncated",
+        "error",
+    ] {
+        assert!(
+            schema["properties"].get(field).is_some(),
+            "serial V2 output schema must describe {field}: {schema}"
+        );
+    }
+    assert_eq!(
+        schema["required"],
+        json!(["task_name", "nickname", "status"]),
+        "the drain always writes status, so it is required"
+    );
+    assert!(
+        description.contains("Serial subagent execution is enabled"),
+        "the serial description must say the call is joined: {description}"
+    );
+
+    let ToolSpec::Namespace(namespace) = create_spawn_agent_tool_v1(options) else {
+        panic!("spawn_agent v1 should be a namespace tool");
+    };
+    let Some(ResponsesApiNamespaceTool::Function(tool)) = namespace.tools.first() else {
+        panic!("spawn_agent v1 should expose a function tool");
+    };
+    let schema = tool
+        .output_schema
+        .as_ref()
+        .expect("spawn_agent v1 output schema")
+        .to_value();
+    for field in [
+        "agent_id",
+        "nickname",
+        "status",
+        "answer",
+        "answer_truncated",
+        "error",
+    ] {
+        assert!(
+            schema["properties"].get(field).is_some(),
+            "serial V1 output schema must describe {field}: {schema}"
+        );
+    }
+    assert_eq!(
+        schema["required"],
+        json!(["agent_id", "nickname", "status"])
+    );
+    assert!(
+        tool.description
+            .contains("Serial subagent execution is enabled"),
+        "the serial V1 description must say the call is joined"
+    );
+
+    // V2 with hidden agent metadata stays hidden: the join adds its own fields, never an identity
+    // field that the configuration hides.
+    let ToolSpec::Function(ResponsesApiTool { output_schema, .. }) = create_spawn_agent_tool_v2(
+        SpawnAgentToolOptions {
+            agent_type_description: "role help".to_string(),
+            hide_agent_type_model_reasoning: true,
+            serial_local: true,
+            ..Default::default()
+        },
+        /*description_override*/ None,
+    ) else {
+        panic!("spawn_agent should be a function tool");
+    };
+    let schema = output_schema.expect("spawn_agent output schema").to_value();
+    assert!(
+        schema["properties"].get("nickname").is_none(),
+        "hidden V2 metadata must stay hidden under serial_local: {schema}"
+    );
+    assert_eq!(schema["required"], json!(["task_name", "status"]));
+
+    // The native tool is byte-for-byte the tool a default session advertises today.
+    let native = SpawnAgentToolOptions {
+        agent_type_description: "role help".to_string(),
+        ..Default::default()
+    };
+    let ToolSpec::Function(ResponsesApiTool {
+        description,
+        output_schema,
+        ..
+    }) = create_spawn_agent_tool_v2(native.clone(), /*description_override*/ None)
+    else {
+        panic!("spawn_agent should be a function tool");
+    };
+    let schema = output_schema.expect("spawn_agent output schema").to_value();
+    assert_eq!(schema["required"], json!(["task_name", "nickname"]));
+    for field in ["status", "answer", "answer_truncated", "error"] {
+        assert!(
+            schema["properties"].get(field).is_none(),
+            "a native spawn_agent output must not describe {field}: {schema}"
+        );
+    }
+    assert!(!description.contains("Serial subagent execution is enabled"));
+
+    let ToolSpec::Namespace(namespace) = create_spawn_agent_tool_v1(native) else {
+        panic!("spawn_agent v1 should be a namespace tool");
+    };
+    let Some(ResponsesApiNamespaceTool::Function(tool)) = namespace.tools.first() else {
+        panic!("spawn_agent v1 should expose a function tool");
+    };
+    let schema = tool
+        .output_schema
+        .as_ref()
+        .expect("spawn_agent v1 output schema")
+        .to_value();
+    assert_eq!(schema["required"], json!(["agent_id", "nickname"]));
+    assert!(
+        !tool
+            .description
+            .contains("Serial subagent execution is enabled")
+    );
+}

@@ -94,6 +94,18 @@ impl LocalAgentControl {
             }
         }
 
+        // A `serial_local` worker's result already reaches the model exactly once, as the bounded
+        // output the foreground drain records under the spawn call that launched it. Delivering
+        // this mail as well would put a second copy of the same result in the parent's context,
+        // and while a batch is draining it would make the parent's mailbox non-empty with the
+        // notification for the very worker the parent is joined to - which is what makes the
+        // parent drop the rest of its own batch. The completion activity item above still fires for
+        // the UI, and no result is lost: the answer text went into the call's output. Only this
+        // child is affected; every other agent's notifications flow through the rest of this path.
+        if self.runtime.is_serial_worker(outcome.thread_id) {
+            return;
+        }
+
         let message = match (&status, outcome.error_info) {
             // V3 workers report successful results themselves.
             (AgentStatus::Completed(_), _) if version == MultiAgentVersion::V3 => return,
