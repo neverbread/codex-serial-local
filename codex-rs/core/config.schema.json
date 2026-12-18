@@ -75,6 +75,14 @@
           "description": "Maximum nesting depth for V1 agent threads. Ignored by V2.",
           "format": "int32",
           "type": "integer"
+        },
+        "subagent_execution_mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SubagentExecutionMode"
+            }
+          ],
+          "description": "How the parent schedules spawned subagents. Defaults to `native`."
         }
       },
       "type": "object"
@@ -5566,6 +5574,24 @@
         }
       ],
       "description": "An explicit default overrides an MCP provider from a lower configuration layer."
+    },
+    "SubagentExecutionMode": {
+      "oneOf": [
+        {
+          "description": "Spawned subagents run concurrently, bounded by the per-session thread limit.",
+          "enum": [
+            "native"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "One foreground subagent worker runs at a time, in the order the parent requested them, with every request kept in a queue instead of a pool of workers.",
+          "enum": [
+            "serial_local"
+          ],
+          "type": "string"
+        }
+      ]
     },
     "ThreadStoreToml": {
       "oneOf": [

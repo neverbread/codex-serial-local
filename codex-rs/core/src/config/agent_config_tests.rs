@@ -45,6 +45,7 @@ async fn load_config_rejects_missing_agent_role_config_file() -> std::io::Result
             default_subagent_reasoning_effort: None,
             job_max_runtime_seconds: None,
             interrupt_message: None,
+            subagent_execution_mode: None,
             roles: BTreeMap::from([(
                 "researcher".to_string(),
                 AgentRoleToml {
@@ -823,6 +824,285 @@ async fn load_config_resolves_agent_controls() -> std::io::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn serial_local_mode_rejects_agents_thread_limit_above_one() -> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    let err = load_base_toml(
+        codex_home.abs(),
+        r#"[agents]
+subagent_execution_mode = "serial_local"
+max_concurrent_threads_per_session = 2
+"#,
+    )
+    .await
+    .expect_err("serial local mode should reject an explicit thread limit above one");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let message = err.to_string();
+    assert!(
+        message.contains("agents.max_concurrent_threads_per_session"),
+        "error should name the offending key: {message}"
+    );
+    assert!(
+        message.contains("must be 1"),
+        "error should say what to change: {message}"
+    );
+    assert!(
+        message.contains("one subagent worker"),
+        "error should explain the intrinsic single worker: {message}"
+    );
+    assert!(
+        message.contains("does not cap the queue"),
+        "error should say the limit does not bound the queue: {message}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_local_mode_rejects_multi_agent_v2_thread_limit_above_one() -> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    let err = load_base_toml(
+        codex_home.abs(),
+        r#"[agents]
+subagent_execution_mode = "serial_local"
+
+[features.multi_agent_v2]
+enabled = true
+max_concurrent_threads_per_session = 3
+"#,
+    )
+    .await
+    .expect_err("serial local mode should reject an explicit V2 thread limit above one");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let message = err.to_string();
+    assert!(
+        message.contains("features.multi_agent_v2.max_concurrent_threads_per_session"),
+        "error should name the offending key: {message}"
+    );
+    assert!(
+        message.contains("must be 1"),
+        "error should say what to change: {message}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_local_mode_rejects_legacy_thread_limit_above_one() -> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    let err = load_base_toml(
+        codex_home.abs(),
+        r#"[agents]
+subagent_execution_mode = "serial_local"
+max_threads = 4
+"#,
+    )
+    .await
+    .expect_err("the aliased thread limit should be rejected in serial local mode");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        err.to_string()
+            .contains("agents.max_concurrent_threads_per_session")
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_local_mode_accepts_thread_limit_of_one() -> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    let config = load_base_toml(
+        codex_home.abs(),
+        r#"[agents]
+subagent_execution_mode = "serial_local"
+max_concurrent_threads_per_session = 1
+
+[features.multi_agent_v2]
+enabled = true
+"#,
+    )
+    .await
+    .expect("an explicit agents thread limit of one is compatible with serial local mode");
+
+    assert_eq!(
+        config.subagent_execution_mode,
+        SubagentExecutionMode::SerialLocal
+    );
+    assert_eq!(
+        (config.agent_max_threads, config.agent_max_depth),
+        (Some(1), DEFAULT_AGENT_MAX_DEPTH)
+    );
+    // `agents.max_concurrent_threads_per_session` is resolved root-inclusive: 1 becomes
+    // 2 internally and then loses one for the root, so both runtimes get one worker.
+    assert_eq!(
+        (
+            config.effective_agent_max_threads(MultiAgentVersion::V1),
+            config.effective_agent_max_threads(MultiAgentVersion::V2)
+        ),
+        (Some(1), Some(1))
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_local_mode_rejects_multi_agent_v2_thread_limit_of_one() -> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    let err = load_base_toml(
+        codex_home.abs(),
+        r#"[agents]
+subagent_execution_mode = "serial_local"
+
+[features.multi_agent_v2]
+enabled = true
+max_concurrent_threads_per_session = 1
+"#,
+    )
+    .await
+    .expect_err("an explicit V2 limit of one resolves to zero worker slots");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let message = err.to_string();
+    assert!(
+        message.contains("features.multi_agent_v2.max_concurrent_threads_per_session"),
+        "error should name the offending key: {message}"
+    );
+    assert!(
+        message.contains("root-inclusive"),
+        "error should name the root-inclusive rule: {message}"
+    );
+    assert!(
+        message.contains("agents.max_concurrent_threads_per_session = 1"),
+        "error should give the supported spelling: {message}"
+    );
+
+    // The rejected value really is unusable: it resolves to effective capacity zero.
+    let native = load_base_toml(
+        codex_home.abs(),
+        r#"[features.multi_agent_v2]
+enabled = true
+max_concurrent_threads_per_session = 1
+"#,
+    )
+    .await
+    .expect("native mode still accepts an explicit V2 limit of one");
+    assert_eq!(
+        native.effective_agent_max_threads(MultiAgentVersion::V2),
+        Some(0)
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_local_mode_without_limits_keeps_default_thread_cap() -> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    let config = load_base_toml(
+        codex_home.abs(),
+        r#"[agents]
+enabled = true
+subagent_execution_mode = "serial_local"
+"#,
+    )
+    .await
+    .expect("serial local mode without an explicit thread limit should load");
+
+    assert_eq!(
+        config.subagent_execution_mode,
+        SubagentExecutionMode::SerialLocal
+    );
+    assert!(config.agents_enabled);
+    assert_eq!(
+        (
+            config.agent_max_threads,
+            config.multi_agent_v2.max_concurrent_threads_per_session,
+            config.effective_agent_max_threads(MultiAgentVersion::V1),
+            config.effective_agent_max_threads(MultiAgentVersion::V2),
+        ),
+        (
+            None,
+            DEFAULT_MULTI_AGENT_V2_MAX_CONCURRENT_THREADS_PER_SESSION,
+            DEFAULT_AGENT_MAX_THREADS,
+            Some(DEFAULT_MULTI_AGENT_V2_MAX_CONCURRENT_THREADS_PER_SESSION - 1),
+        )
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_local_mode_defaults_to_native_when_unset() -> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    let config = load_base_toml(codex_home.abs(), "").await?;
+
+    assert_eq!(
+        config.subagent_execution_mode,
+        SubagentExecutionMode::Native
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_local_mode_native_keeps_thread_limit_behavior() -> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    let agents_only = load_base_toml(
+        codex_home.abs(),
+        r#"[agents]
+max_concurrent_threads_per_session = 7
+"#,
+    )
+    .await
+    .expect("native mode should accept a thread limit above one");
+    assert_eq!(
+        agents_only.subagent_execution_mode,
+        SubagentExecutionMode::Native
+    );
+    assert_eq!(
+        (
+            agents_only.agent_max_threads,
+            agents_only
+                .multi_agent_v2
+                .max_concurrent_threads_per_session,
+            agents_only.effective_agent_max_threads(MultiAgentVersion::V1),
+            agents_only.effective_agent_max_threads(MultiAgentVersion::V2),
+        ),
+        (Some(7), 8, Some(7), Some(7))
+    );
+
+    let explicit = load_base_toml(
+        codex_home.abs(),
+        r#"[agents]
+subagent_execution_mode = "native"
+max_concurrent_threads_per_session = 7
+
+[features.multi_agent_v2]
+enabled = true
+max_concurrent_threads_per_session = 7
+"#,
+    )
+    .await
+    .expect("explicit native mode should accept a thread limit above one");
+    assert_eq!(
+        explicit.subagent_execution_mode,
+        SubagentExecutionMode::Native
+    );
+    assert_eq!(
+        (
+            explicit.agent_max_threads,
+            explicit.multi_agent_v2.max_concurrent_threads_per_session,
+            explicit.effective_agent_max_threads(MultiAgentVersion::V1),
+            explicit.effective_agent_max_threads(MultiAgentVersion::V2),
+        ),
+        (Some(7), 7, Some(7), Some(6))
+    );
+
+    Ok(())
+}
+
 fn config_with_nicknames(candidates: &[&str]) -> ConfigToml {
     ConfigToml {
         agents: Some(AgentsToml {
@@ -1418,6 +1698,88 @@ max_concurrent_threads_per_session = 1
         ),
         (None, Some(0))
     );
+
+    Ok(())
+}
+#[tokio::test]
+async fn serial_local_generation_route_rejects_guardian_v2_sampler() -> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    let err = load_base_toml(
+        codex_home.abs(),
+        r#"[agents]
+subagent_execution_mode = "serial_local"
+
+[features]
+guardianv2 = true
+"#,
+    )
+    .await
+    .expect_err("serial local mode should refuse a sampler that bypasses the generation gate");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let message = err.to_string();
+    assert!(
+        message.contains("features.guardianv2"),
+        "error should name the offending feature: {message}"
+    );
+    assert!(
+        message.contains("one-generation-per-service gate"),
+        "error should say why: {message}"
+    );
+    assert!(
+        message.contains("blocking Guardian review"),
+        "error should say what stays available: {message}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_local_generation_route_rejects_guardian_v3_sampler() -> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    let err = load_base_toml(
+        codex_home.abs(),
+        r#"[agents]
+subagent_execution_mode = "serial_local"
+
+[features.guardianv3]
+enabled = true
+"#,
+    )
+    .await
+    .expect_err("serial local mode should refuse the v3 housekeeper sampler too");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let message = err.to_string();
+    assert!(
+        message.contains("features.guardianv3"),
+        "error should name the offending feature: {message}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_local_generation_route_keeps_blocking_guardian_review() -> std::io::Result<()> {
+    // The blocking reviewer runs as a Core session, so its requests cross the same gated wire
+    // sites as any other turn: refusing the samplers must not cost it.
+    let codex_home = TempDir::new()?;
+    let config = load_base_toml(
+        codex_home.abs(),
+        r#"[agents]
+subagent_execution_mode = "serial_local"
+
+[features]
+guardian_approval = true
+"#,
+    )
+    .await?;
+
+    assert_eq!(
+        config.subagent_execution_mode,
+        SubagentExecutionMode::SerialLocal
+    );
+    assert!(config.features.enabled(Feature::GuardianApproval));
 
     Ok(())
 }

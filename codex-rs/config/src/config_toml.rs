@@ -827,6 +827,8 @@ pub struct AgentsToml {
     /// Whether to record a model-visible message when an agent turn is interrupted.
     /// Defaults to true.
     pub interrupt_message: Option<bool>,
+    /// How the parent schedules spawned subagents. Defaults to `native`.
+    pub subagent_execution_mode: Option<SubagentExecutionMode>,
 
     /// User-defined role declarations keyed by role name.
     ///
@@ -839,6 +841,17 @@ pub struct AgentsToml {
     /// ```
     #[serde(default, flatten)]
     pub roles: BTreeMap<String, AgentRoleToml>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentExecutionMode {
+    /// Spawned subagents run concurrently, bounded by the per-session thread limit.
+    #[default]
+    Native,
+    /// One foreground subagent worker runs at a time, in the order the parent requested
+    /// them, with every request kept in a queue instead of a pool of workers.
+    SerialLocal,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]

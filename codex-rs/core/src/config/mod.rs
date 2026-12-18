@@ -35,6 +35,7 @@ use codex_config::config_toml::ProjectConfig;
 use codex_config::config_toml::RealtimeAudioConfig;
 use codex_config::config_toml::RealtimeConfig;
 use codex_config::config_toml::ResponseProcessMode;
+use codex_config::config_toml::SubagentExecutionMode;
 use codex_config::config_toml::ThreadStoreToml;
 use codex_config::config_toml::validate_model_providers;
 use codex_config::loader::load_config_layers_state;
@@ -293,7 +294,7 @@ pub(crate) const DEFAULT_MULTI_AGENT_V2_MAX_CONCURRENT_THREADS_PER_SESSION: usiz
 pub(crate) const DEFAULT_MULTI_AGENT_V2_MIN_WAIT_TIMEOUT_MS: i64 = 10_000;
 pub(crate) const DEFAULT_MULTI_AGENT_V2_MAX_WAIT_TIMEOUT_MS: i64 = 3600 * 1000;
 pub(crate) const DEFAULT_MULTI_AGENT_V2_DEFAULT_WAIT_TIMEOUT_MS: i64 = 30_000;
-const DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE: &str = "collaboration";
+pub(crate) const DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE: &str = "collaboration";
 
 pub(crate) const HARD_MIN_MULTI_AGENT_V2_TIMEOUT_MS: i64 = 0;
 pub(crate) const HARD_MAX_MULTI_AGENT_V2_TIMEOUT_MS: i64 =
@@ -1042,6 +1043,9 @@ pub struct Config {
 
     /// User-configured maximum number of spawned agent threads per session.
     pub agent_max_threads: Option<usize>,
+
+    /// How the parent schedules spawned subagents: concurrently, or one foreground worker.
+    pub subagent_execution_mode: SubagentExecutionMode,
 
     /// Default model for spawned subagents when the spawn call does not select one.
     pub agent_default_subagent_model: Option<String>,
@@ -3525,6 +3529,95 @@ fn validate_multi_agent_v2_wait_timeout(label: &str, value: i64) -> std::io::Res
     Ok(())
 }
 
+/// `agents.subagent_execution_mode = "serial_local"` keeps one subagent worker running
+/// intrinsically, so an explicit concurrency limit above one is contradictory: it cannot
+/// be honored, and it does not bound the queue of pending subagent requests either.
+///
+/// The two spellings of the limit are not the same number. V2's configured number is
+/// root-inclusive: `agents.max_concurrent_threads_per_session = 1` is resolved as
+/// `1 + 1` and then loses one for the root turn (`resolve_multi_agent_v2_config` and
+/// `effective_agent_max_threads`), so it means one worker, while an explicit
+/// `features.multi_agent_v2.max_concurrent_threads_per_session = 1` stays at one and
+/// resolves to effective capacity `0`, so the first spawn fails.
+fn validate_serial_local_thread_limits(
+    agent_max_threads: Option<usize>,
+    multi_agent_v2_max_threads: Option<usize>,
+) -> std::io::Result<()> {
+    validate_serial_local_thread_limit(
+        "agents.max_concurrent_threads_per_session",
+        agent_max_threads,
+    )?;
+    let v2_label = "features.multi_agent_v2.max_concurrent_threads_per_session";
+    validate_serial_local_thread_limit(v2_label, multi_agent_v2_max_threads)?;
+    if multi_agent_v2_max_threads.is_some_and(|max_threads| max_threads <= 1) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{v2_label} must be at least 2 when agents.subagent_execution_mode is \
+                 \"serial_local\": {v2_label} is root-inclusive, so {max} leaves \
+                 {slots} for subagent workers once the root turn is counted and the first \
+                 spawn fails. Set agents.max_concurrent_threads_per_session = 1 instead; \
+                 that key is resolved root-inclusive too, so 1 means one worker.",
+                max = multi_agent_v2_max_threads.unwrap_or_default(),
+                slots = multi_agent_v2_max_threads
+                    .unwrap_or_default()
+                    .saturating_sub(1),
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Gate G9: the Guardian v2 async scorer and the Guardian v3 housekeeper sampler run model
+/// requests against the owning thread's provider through their own `codex_api::ResponsesClient`
+/// (`ext/guardian-v2/src/async_scorer/sampler/connection_pool.rs:342`,
+/// `ext/guardian-v3/src/housekeeper_transport.rs:194,387`), so they bypass the two sites in
+/// `core/src/client.rs` that hold the one-generation permit. Refuse the combination instead of
+/// leaving a second generation uncounted on a single-slot local server.
+///
+/// Blocking Guardian review is not affected: it runs as a Core session
+/// (`guardian/review_session.rs`) and its requests cross the same gated wire sites as any other.
+fn validate_serial_local_generation_routes(features: &Features) -> std::io::Result<()> {
+    for feature in [
+        Feature::GuardianV2,
+        Feature::GuardianV3,
+        Feature::GuardianV3Shadow,
+    ] {
+        if features.enabled(feature) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "features.{} cannot be enabled with agents.subagent_execution_mode = \
+                     \"serial_local\": that sampler sends model requests to the same inference \
+                     service through its own client, outside the one-generation-per-service gate. \
+                     Turn the sampler feature off, or use agents.subagent_execution_mode = \
+                     \"native\"; blocking Guardian review (features.guardian_approval) stays \
+                     available in serial local mode.",
+                    feature.key()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_serial_local_thread_limit(
+    label: &str,
+    max_concurrent_threads_per_session: Option<usize>,
+) -> std::io::Result<()> {
+    if max_concurrent_threads_per_session.is_some_and(|max_threads| max_threads > 1) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{label} must be 1 when agents.subagent_execution_mode is \"serial_local\": \
+                 serial local mode keeps one subagent worker running at a time, and {label} \
+                 does not cap the queue of pending subagent requests"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_multi_agent_v2_tool_namespace(namespace: Option<&str>) -> std::io::Result<()> {
     const LABEL: &str = "features.multi_agent_v2.tool_namespace";
     const MAX_LEN: usize = 64;
@@ -4457,6 +4550,19 @@ impl Config {
                 "agents.max_concurrent_threads_per_session must be at least 1",
             ));
         }
+        let subagent_execution_mode = cfg
+            .agents
+            .as_ref()
+            .and_then(|agents| agents.subagent_execution_mode)
+            .unwrap_or_default();
+        if subagent_execution_mode == SubagentExecutionMode::SerialLocal {
+            validate_serial_local_thread_limits(
+                agent_max_threads,
+                multi_agent_v2_toml_config(cfg.features.as_ref())
+                    .and_then(|config| config.max_concurrent_threads_per_session),
+            )?;
+            validate_serial_local_generation_routes(&features)?;
+        }
         let agent_max_depth = cfg
             .agents
             .as_ref()
@@ -5035,6 +5141,7 @@ impl Config {
             tool_output_token_limit: cfg.tool_output_token_limit,
             agents_enabled,
             agent_max_threads,
+            subagent_execution_mode,
             agent_default_subagent_model,
             agent_default_subagent_reasoning_effort,
             agent_max_depth,

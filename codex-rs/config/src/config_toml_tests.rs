@@ -2,13 +2,16 @@
 
 //! Parsing and compatibility of top-level config.toml sections.
 
+use crate::config_toml::AgentRoleToml;
 use crate::config_toml::AgentsToml;
 use crate::config_toml::ConfigToml;
 use crate::config_toml::ExperimentalRequestUserInput;
+use crate::config_toml::SubagentExecutionMode;
 use crate::config_toml::ToolsToml;
 use crate::types::BundledSkillsConfig;
 use crate::types::SkillsConfig;
 use pretty_assertions::assert_eq;
+use std::collections::BTreeMap;
 
 #[test]
 fn parses_bundled_skills_config() {
@@ -155,6 +158,122 @@ max_threads = 7
     let serialized = toml::to_string(&legacy).expect("agents config should serialize");
     assert!(serialized.contains("max_concurrent_threads_per_session = 7"));
     assert!(!serialized.contains("max_threads"));
+}
+
+#[test]
+fn serial_local_subagent_execution_mode_round_trips() {
+    let parsed: ConfigToml = toml::from_str(
+        r#"[agents]
+subagent_execution_mode = "serial_local"
+"#,
+    )
+    .expect("serial_local subagent execution mode should parse");
+
+    assert_eq!(
+        parsed.agents,
+        Some(AgentsToml {
+            subagent_execution_mode: Some(SubagentExecutionMode::SerialLocal),
+            ..Default::default()
+        })
+    );
+
+    let serialized = toml::to_string(&parsed).expect("serial_local agents config should serialize");
+    assert!(serialized.contains("subagent_execution_mode = \"serial_local\""));
+
+    let native: ConfigToml = toml::from_str(
+        r#"[agents]
+subagent_execution_mode = "native"
+"#,
+    )
+    .expect("explicit native subagent execution mode should parse");
+    assert_eq!(
+        native.agents,
+        Some(AgentsToml {
+            subagent_execution_mode: Some(SubagentExecutionMode::Native),
+            ..Default::default()
+        })
+    );
+
+    assert!(
+        toml::from_str::<ConfigToml>("[agents]\nsubagent_execution_mode = \"parallel\"\n").is_err(),
+        "an unknown subagent execution mode should be rejected"
+    );
+}
+
+#[test]
+fn serial_local_subagent_execution_mode_absent_keeps_native_default() {
+    let parsed: ConfigToml = toml::from_str(
+        r#"[agents]
+enabled = true
+max_concurrent_threads_per_session = 7
+"#,
+    )
+    .expect("agents config without an execution mode should parse");
+
+    assert_eq!(
+        parsed.agents,
+        Some(AgentsToml {
+            enabled: Some(true),
+            max_concurrent_threads_per_session: Some(7),
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        parsed
+            .agents
+            .as_ref()
+            .and_then(|agents| agents.subagent_execution_mode)
+            .unwrap_or_default(),
+        SubagentExecutionMode::Native
+    );
+
+    let serialized = toml::to_string(&parsed).expect("agents config should serialize");
+    assert!(
+        !serialized.contains("subagent_execution_mode"),
+        "an absent mode must not appear in the serialized config"
+    );
+}
+
+#[test]
+fn serial_local_subagent_execution_mode_coexists_with_role_tables() {
+    let parsed: ConfigToml = toml::from_str(
+        r#"[agents]
+subagent_execution_mode = "serial_local"
+
+[agents.researcher]
+description = "Research-focused role."
+
+[agents.execution_mode]
+description = "A role whose name matches the rejected key candidate."
+"#,
+    )
+    .expect("role tables must still parse alongside subagent_execution_mode");
+
+    assert_eq!(
+        parsed.agents,
+        Some(AgentsToml {
+            subagent_execution_mode: Some(SubagentExecutionMode::SerialLocal),
+            roles: BTreeMap::from([
+                (
+                    "execution_mode".to_string(),
+                    AgentRoleToml {
+                        description: Some(
+                            "A role whose name matches the rejected key candidate.".to_string(),
+                        ),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "researcher".to_string(),
+                    AgentRoleToml {
+                        description: Some("Research-focused role.".to_string()),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        })
+    );
 }
 
 #[test]
