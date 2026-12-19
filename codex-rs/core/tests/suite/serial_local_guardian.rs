@@ -39,6 +39,7 @@ use codex_core::config::Constrained;
 use codex_core::config::GuardianInferenceProvider;
 use codex_core::generation_gate_stats;
 use codex_core::serial_batch_stats;
+use codex_core::test_support::history_with_tool_call_metadata;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::models::PermissionProfile;
@@ -46,7 +47,9 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::GuardianAssessmentStatus;
 use codex_protocol::protocol::MultiAgentVersion;
+use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadSettingsOverrides;
+use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnEnvironmentRequests;
 use codex_protocol::user_input::UserInput;
 use core_test_support::responses::ev_assistant_message;
@@ -71,6 +74,7 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::broadcast;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
 
@@ -78,6 +82,7 @@ const V1_NAMESPACE: &str = "multi_agent_v1";
 const BATCH_PROMPT: &str = "serial guardian batch prompt";
 const TASK_A: &str = "serial guardian task alpha needs an approval";
 const TASK_B: &str = "serial guardian task beta stays queued";
+const TASK_C: &str = "serial guardian task gamma never starts";
 const SINGLE_PROMPT: &str = "serial guardian single turn prompt";
 const TOOLS_PROMPT: &str = "serial guardian tool surface prompt";
 /// Printed by the command the review is about. It is the only evidence that the action actually
@@ -85,12 +90,18 @@ const TOOLS_PROMPT: &str = "serial guardian tool surface prompt";
 const MARKER: &str = "serial-guardian-escalated-marker";
 const CALL_A: &str = "call-guardian-a";
 const CALL_B: &str = "call-guardian-b";
+const CALL_C: &str = "call-guardian-c";
+const STOP_PROMPT: &str = "serial guardian stop during a pending review";
 const EXEC_CALL: &str = "exec-needs-review";
 /// How long the mock holds a review response unstarted, so the review is provably in flight while
 /// the queue state is read. Comfortably shorter than `DEADLINE`.
 const REVIEW_HOLD: Duration = Duration::from_secs(/*secs*/ 4);
 /// How long a review may take before the reviewer gives up, for the timeout case.
 const REVIEW_BUDGET: Duration = Duration::from_millis(/*millis*/ 700);
+/// How long the mock holds a review response unstarted for the tests that interrupt *during* the
+/// review. Long enough that the interrupt provably lands while the decision is still outstanding,
+/// and strictly shorter than `DEADLINE`.
+const REVIEW_HELD_FOR_INTERRUPT: Duration = Duration::from_secs(/*secs*/ 25);
 /// How long the native-mode control spends watching its session's events before it reports what it
 /// saw. It is a bound on observation, not a claim that the turn settles.
 const CONTROL_WAIT: Duration = Duration::from_secs(/*secs*/ 20);
@@ -1144,4 +1155,237 @@ fn tool_names(body: &Value) -> Vec<String> {
         }
     }
     names.into_iter().collect()
+}
+
+/// Bounded read of the next created thread. The guardian suite had no such helper because its
+/// other tests read the thread set as a whole rather than the launch order.
+async fn next_created_bounded(created: &mut broadcast::Receiver<ThreadId>) -> ThreadId {
+    tokio::time::timeout(DEADLINE, created.recv())
+        .await
+        .expect("a worker thread should be created")
+        .expect("thread-created subscription should stay open")
+}
+
+/// The `function_call_output` items recorded for this session, as `(call_id, text)` in history
+/// order, so an interrupted turn can be checked call by call.
+async fn recorded_outputs(test: &TestCodex) -> Vec<(String, String)> {
+    history_with_tool_call_metadata(&test.codex)
+        .await
+        .into_iter()
+        .filter_map(|item| match item {
+            codex_protocol::models::ResponseItem::FunctionCallOutput {
+                call_id: Some(call_id),
+                output,
+                ..
+            } => Some((call_id, output.body.to_text().unwrap_or_default())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Fixture "cancel while queued, streaming, awaiting approval or cleaning up" (plan Milestone 5),
+/// the awaiting-approval half: Stop lands while a worker is parked on an approval whose decision
+/// has not come back. The review reached the wire and the mock is still holding the verdict, and
+/// the batch's own `approval_wait` flag is read before the interrupt is submitted, so the Stop
+/// provably lands inside the wait rather than after it.
+///
+/// What has to hold anyway: every `function_call` this turn recorded gets exactly one
+/// `function_call_output` in source order; the queued worker is closed without ever launching; a
+/// cancelled review is not an approval, so the marker never reaches the model; the worker the
+/// review was holding is released; and the service's one permit comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serial_local_guardian_stop_during_pending_review_settles_the_batch() -> Result<()> {
+    let server = start_mock_server().await;
+    let mut builder = serial_with_review();
+    let test = builder.build(&server).await?;
+    let root_id = test.session_configured.thread_id;
+    let mut created = test.thread_manager.subscribe_thread_created();
+
+    // Parent: three spawns. Worker A answers normally. Worker B asks for an escalated command and
+    // the reviewer holds the verdict. Nothing is mounted for worker C or for the parent's follow-up:
+    // neither may happen, and a session that tried would find no route to answer it.
+    mount_response_once_match(
+        &server,
+        turn_matcher(STOP_PROMPT, /*wants_output*/ false),
+        sse_response(sse(vec![
+            ev_response_created("resp-guardian-stop-parent"),
+            spawn_call(CALL_A, TASK_A),
+            spawn_call(CALL_B, TASK_B),
+            spawn_call(CALL_C, TASK_C),
+            ev_completed("resp-guardian-stop-parent"),
+        ])),
+    )
+    .await;
+    mount_response_once_match(
+        &server,
+        turn_matcher(TASK_A, /*wants_output*/ false),
+        sse_response(sse(answer_events(
+            "worker-a",
+            "alpha settled before the review",
+        ))),
+    )
+    .await;
+    mount_response_once_match(
+        &server,
+        turn_matcher(TASK_B, /*wants_output*/ false),
+        sse_response(sse(vec![
+            ev_response_created("resp-guardian-stop-worker-b"),
+            escalated_exec_call(EXEC_CALL),
+            ev_completed("resp-guardian-stop-worker-b"),
+        ])),
+    )
+    .await;
+    let reviewer = mount_response_once_match(
+        &server,
+        guardian_matcher(),
+        verdict_template(json!({ "outcome": "allow" })).set_delay(REVIEW_HELD_FOR_INTERRUPT),
+    )
+    .await;
+
+    start_asking_turn(&test, STOP_PROMPT).await?;
+
+    let worker_a = next_created_bounded(&mut created).await;
+    let worker_b = next_created_bounded(&mut created).await;
+    assert_ne!(worker_a, worker_b);
+
+    // The review is on the wire and still unanswered; wait for the batch to report the open wait
+    // rather than assuming the mock's delay has been noticed yet.
+    reviewer.wait_for_request(/*index*/ 0).await;
+    let open = tokio::time::timeout(DEADLINE, async {
+        loop {
+            if batch_for(root_id).approval_wait {
+                break true;
+            }
+            tokio::time::sleep(Duration::from_millis(/*millis*/ 20)).await;
+        }
+    })
+    .await
+    .unwrap_or(/*default*/ false);
+    assert!(open, "the batch never reported an open approval wait");
+
+    let batch = batch_for(root_id);
+    assert_eq!(batch.approval_waits, 1, "{batch:?}");
+    assert_eq!(
+        batch.running.as_deref(),
+        Some("spawn#1"),
+        "the second worker is the entry parked on the review: {batch:?}"
+    );
+    assert_eq!(batch.recorded, 3, "{batch:?}");
+    assert_eq!(
+        batch.settled, 1,
+        "only the first worker had settled: {batch:?}"
+    );
+    assert_eq!(
+        batch.pending, 2,
+        "the parked worker and the queued one are both unresolved: {batch:?}"
+    );
+    assert_eq!(batch.workers_joined, 1, "{batch:?}");
+
+    // Still exactly two workers: the queued third has no thread while the review is open.
+    let launched: Vec<ThreadId> = {
+        let mut seen = vec![worker_a, worker_b];
+        while let Ok(thread_id) = created.try_recv() {
+            seen.push(thread_id);
+        }
+        seen
+    };
+    assert_eq!(launched.len(), 2, "no worker beyond A and B: {launched:?}");
+
+    // Stop, inside the wait.
+    test.codex.submit(Op::Interrupt).await?;
+    let terminal = wait_for_event_with_timeout(
+        &test.codex,
+        |event| matches!(event, EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_)),
+        DEADLINE,
+    )
+    .await;
+    let EventMsg::TurnAborted(aborted) = terminal else {
+        panic!("a stopped turn must end as an aborted turn: {terminal:?}");
+    };
+    assert_eq!(aborted.reason, TurnAbortReason::Interrupted);
+
+    // History first: three recorded calls, three outputs, in source order, none of them duplicated.
+    let outputs = recorded_outputs(&test).await;
+    let ids: Vec<&str> = outputs.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![CALL_A, CALL_B, CALL_C],
+        "one output per recorded call, in source order: {outputs:?}"
+    );
+    for id in [CALL_A, CALL_B, CALL_C] {
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|(recorded, _)| recorded == id)
+                .count(),
+            1,
+            "call {id} needs exactly one output: {outputs:?}"
+        );
+    }
+    let text = |id: &str| {
+        outputs
+            .iter()
+            .find(|(recorded, _)| recorded == id)
+            .map(|(_, body)| body.clone())
+            .unwrap_or_default()
+    };
+    assert!(
+        text(CALL_A).contains("completed"),
+        "the settled worker keeps its result: {}",
+        text(CALL_A)
+    );
+    assert!(
+        text(CALL_B).contains("interrupted") || text(CALL_B).contains("uncertain"),
+        "the worker that was parked on the review is reported, not hidden: {}",
+        text(CALL_B)
+    );
+    assert!(
+        text(CALL_C).contains("aborted before dispatch"),
+        "the queued worker is cancelled without being launched: {}",
+        text(CALL_C)
+    );
+    // A cancelled review is not an approval: the command it was about never ran, so its marker
+    // never entered this session's history.
+    let all: String = outputs.iter().map(|(_, body)| body.as_str()).collect();
+    assert!(
+        !all.contains(MARKER),
+        "a review interrupted before its verdict still must not run the action: {all}"
+    );
+
+    // Cleanup: the worker the review held is released, nothing further launched, and one review was
+    // ever sent.
+    assert_eq!(
+        test.thread_manager.list_thread_ids().await,
+        vec![root_id],
+        "Stop must release the worker parked on the review"
+    );
+    while let Ok(thread_id) = created.try_recv() {
+        panic!("a worker launched after the Stop: {thread_id}");
+    }
+    assert_eq!(reviewer.requests().len(), 1, "one review for one approval");
+
+    // And the permit the review held comes back: the cancelled stream must not leave the service
+    // occupied.
+    let released = tokio::time::timeout(DEADLINE, async {
+        loop {
+            if gate_for(&server).active == 0 {
+                break true;
+            }
+            tokio::time::sleep(Duration::from_millis(/*millis*/ 20)).await;
+        }
+    })
+    .await
+    .unwrap_or(/*default*/ false);
+    let gate = gate_for(&server);
+    assert!(
+        released,
+        "the cancelled review kept its generation: {gate:?}"
+    );
+    assert_eq!(
+        gate.peak_active, 1,
+        "never two generations at once: {gate:?}"
+    );
+    assert_eq!(gate.admitted, gate.released, "no permit leaked: {gate:?}");
+
+    Ok(())
 }

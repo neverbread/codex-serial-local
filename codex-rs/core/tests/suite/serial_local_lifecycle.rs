@@ -5,8 +5,10 @@
 //! captured string; none of them wait on model prose.
 
 use anyhow::Result;
+use codex_config::config_toml::SubagentExecutionMode;
 use codex_core::JoinOutcome;
 use codex_core::WorkerRelease;
+use codex_core::test_support::history_with_tool_call_metadata;
 use codex_features::Feature;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::AgentStatus;
@@ -646,6 +648,168 @@ async fn serial_local_join_cancellation_stops_waiting_on_a_running_worker() -> R
     assert_eq!(
         test.thread_manager.list_thread_ids().await,
         vec![test.session_configured.thread_id]
+    );
+
+    Ok(())
+}
+
+/// A V1 tree with the mode under test and capacity for exactly one worker. The other builders in
+/// this file deliberately leave the mode off, because they exercise the join and release
+/// primitives directly; a resume test needs the mode, because what is being replayed is a batch
+/// that ran through the drain.
+fn v1_serial_builder() -> TestCodexBuilder {
+    v1_builder().with_config(|config| {
+        config.subagent_execution_mode = SubagentExecutionMode::SerialLocal;
+        config.agent_max_threads = Some(/*max_threads*/ 1);
+    })
+}
+
+/// The `function_call_output` items this session has, as `(call_id, text)` in history order.
+async fn recorded_outputs(test: &TestCodex) -> Vec<(String, String)> {
+    history_with_tool_call_metadata(&test.codex)
+        .await
+        .into_iter()
+        .filter_map(|item| match item {
+            codex_protocol::models::ResponseItem::FunctionCallOutput {
+                call_id: Some(call_id),
+                output,
+                ..
+            } => Some((call_id, output.body.to_text().unwrap_or_default())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Fixture "default settings and existing limit of one" (plan Milestone 5), the resume half: a
+/// session that ran a serial batch to completion, restarted from its own rollout. The restored
+/// thread replays the batch as ordinary history - one output per original call - carries no live
+/// worker, and still admits the next spawn at capacity one. A resume that re-registered a released
+/// worker, or that replayed a call without its output, breaks here rather than in the panel: the
+/// second spawn would come back with `limit reached` instead of a worker, or the replayed history
+/// would be illegal for the model.
+///
+/// What this does **not** claim, and what the measured behaviour rules out today: that the batch
+/// semantics survive the restart. `resumed.config.subagent_execution_mode` comes back `Native`
+/// (asserted below), because a resume rebuilds the thread from the configuration recorded in its
+/// rollout, and the mode is not part of that record. So the resumed turn's spawn is dispatched the
+/// ordinary eager way and its recorded output is the spawn handler's own acknowledgment, with no
+/// joined `status`. The assertion is deliberately pinned to the measured value: if a later change
+/// carries the mode across a resume, this test fails and the resume fixture can be extended to the
+/// drain instead of only to history and capacity. See the G12 row of
+/// `docs/SERIAL_SUBAGENT_GATES.md`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serial_local_v1_resume_after_a_settled_batch_admits_the_next_worker() -> Result<()> {
+    let server = start_mock_server().await;
+    mount_parent_spawn_turn(
+        &server,
+        FIRST_PROMPT,
+        "call-first",
+        V1_NAMESPACE,
+        json!({ "message": FIRST_TASK, "fork_context": false }),
+    )
+    .await;
+    mount_worker_answer(&server, FIRST_TASK, "call-first", FIRST_ANSWER).await;
+
+    let mut builder = v1_serial_builder();
+    let test = builder.build(&server).await?;
+    let root_id = test.session_configured.thread_id;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    test.submit_text_turn(FIRST_PROMPT).await?;
+    let worker_id = created_thread(&mut created).await;
+    assert_ne!(worker_id, root_id);
+    assert_eq!(
+        test.config.subagent_execution_mode,
+        SubagentExecutionMode::SerialLocal,
+        "the turn being replayed really ran in the mode under test"
+    );
+    assert_eq!(
+        test.thread_manager.list_thread_ids().await,
+        vec![root_id],
+        "the drain must have released the worker it joined"
+    );
+    let before = recorded_outputs(&test).await;
+    assert_eq!(
+        before.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        vec!["call-first"],
+        "one output for the settled call: {before:?}"
+    );
+    let first_text = before[0].1.clone();
+    assert!(
+        first_text.contains("completed") && first_text.contains(FIRST_ANSWER),
+        "the joined result is what history carries: {first_text}"
+    );
+
+    // Restart the same session from its own rollout: a new runtime over the persisted history.
+    let resumed = builder.restart(&server, &test).await?;
+    assert_eq!(
+        resumed.session_configured.thread_id, root_id,
+        "the resume restores the same thread"
+    );
+    assert_eq!(
+        resumed.config.subagent_execution_mode,
+        SubagentExecutionMode::Native,
+        "measured: a resume does not carry `subagent_execution_mode`; see this test's doc comment"
+    );
+    assert_eq!(
+        resumed.thread_manager.list_thread_ids().await,
+        vec![root_id],
+        "a resumed session must not carry a live worker from the batch it replayed"
+    );
+
+    // The next spawn at capacity one. This is the assertion the resume could break: a slot the
+    // restart resurrected answers the spawn with the capacity error instead of launching it.
+    mount_parent_spawn_turn(
+        &server,
+        SECOND_PROMPT,
+        "call-second",
+        V1_NAMESPACE,
+        json!({ "message": SECOND_TASK, "fork_context": false }),
+    )
+    .await;
+    mount_worker_answer(&server, SECOND_TASK, "call-second", SECOND_ANSWER).await;
+    let mut resumed_created = resumed.thread_manager.subscribe_thread_created();
+    resumed.submit_text_turn(SECOND_PROMPT).await?;
+    let second_worker = created_thread(&mut resumed_created).await;
+    assert_ne!(second_worker, worker_id);
+    while let Ok(thread_id) = resumed_created.try_recv() {
+        panic!("the resumed session launched a worker it has no call for: {thread_id}");
+    }
+
+    let outputs = recorded_outputs(&resumed).await;
+    let ids: Vec<&str> = outputs.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["call-first", "call-second"],
+        "the replayed call keeps exactly one output and the new call gets one: {outputs:?}"
+    );
+    let first_output = outputs
+        .iter()
+        .find(|(recorded, _)| recorded == "call-first")
+        .map(|(_, body)| body.clone())
+        .unwrap_or_default();
+    assert!(
+        first_output.contains("completed") && first_output.contains(FIRST_ANSWER),
+        "the replayed call keeps the joined result the drain recorded: {first_output}"
+    );
+    let second_output = outputs
+        .iter()
+        .find(|(recorded, _)| recorded == "call-second")
+        .map(|(_, body)| body.clone())
+        .unwrap_or_default();
+    assert!(
+        !second_output.contains(CAPACITY_ERROR),
+        "the next turn's spawn hit the capacity limit after the resume: {second_output}"
+    );
+    // Only its `agent_id` and nickname, not a joined `status`: the resumed turn ran without the
+    // mode, which is what this test's doc comment records.
+    assert!(
+        second_output.contains("agent_id") && !second_output.contains("\"status\""),
+        "the resumed turn dispatched its spawn the ordinary way: {second_output}"
+    );
+    let live_after = resumed.thread_manager.list_thread_ids().await;
+    assert!(
+        !live_after.contains(&worker_id),
+        "the replayed batch's worker came back live: {live_after:?}"
     );
 
     Ok(())

@@ -11,6 +11,7 @@
 
 use anyhow::Result;
 use codex_config::config_toml::SubagentExecutionMode;
+use codex_core::TurnInputRequest;
 use codex_core::test_support::history_with_tool_call_metadata;
 use codex_features::Feature;
 use codex_protocol::ThreadId;
@@ -18,6 +19,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::TurnAbortReason;
+use codex_protocol::user_input::UserInput;
 use core_test_support::responses::ResponseMock;
 use core_test_support::responses::ResponsesRequest;
 use core_test_support::responses::ev_assistant_message;
@@ -48,6 +50,9 @@ const V1_NAMESPACE: &str = "multi_agent_v1";
 const V2_NAMESPACE: &str = "collaboration";
 const BATCH_PROMPT: &str = "serial batch prompt";
 const STOP_PROMPT: &str = "serial stop prompt";
+const ADAPTIVE_PROMPT: &str = "serial adaptive second batch prompt";
+const STEER_PROMPT: &str = "serial batch steered while a worker runs";
+const STEER_TEXT: &str = "steered instruction that arrives while the batch runs";
 const NEXT_TURN_PROMPT: &str = "serial turn after the stopped batch";
 const TASK_A: &str = "serial task alpha";
 const TASK_B: &str = "serial task beta";
@@ -1208,6 +1213,282 @@ async fn serial_local_v2_batch_runs_every_spawn_once() -> Result<()> {
             "the V2 task name the model uses for follow-up calls must survive the join: {text}"
         );
     }
+
+    Ok(())
+}
+
+/// Fixture "failure in the middle, nested delegation, role overrides, huge results and adaptive
+/// second batch" (plan Milestone 5), the adaptive-batch half: one turn whose *second* parent
+/// request emits another batch. The first batch is drained and its outputs are handed back; the
+/// model then asks for two more workers, which belong to a new per-attempt batch and must run in
+/// the same turn, at capacity one, with every call answered exactly once.
+///
+/// Nothing here is a timing claim: the ordering is the race in `expect_no_launch_until_worker_ends`
+/// (a launch that beat the head worker's own terminal turn event fails it), and every wait is
+/// bounded by `COMPLETION_BOUND` or by `next_created`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serial_local_adaptive_second_batch_runs_in_source_order() -> Result<()> {
+    let server = start_mock_server().await;
+    // Parent, request 1: two spawns and nothing else.
+    mount_sse_once_match(
+        &server,
+        move |request: &wiremock::Request| {
+            body_contains(request, ADAPTIVE_PROMPT) && call_output_ids(request).is_empty()
+        },
+        sse(vec![
+            ev_response_created("resp-adaptive-parent"),
+            spawn_call("call-a", TASK_A),
+            spawn_call("call-b", TASK_B),
+            ev_completed("resp-adaptive-parent"),
+        ]),
+    )
+    .await;
+    mount_worker_answer(&server, TASK_A, "call-a", ANSWER_A).await;
+    mount_worker_answer(&server, TASK_B, "call-b", ANSWER_B).await;
+    // Parent, request 2: the only request that carries call-a's output but not call-c's, i.e. the
+    // resume after the *first* batch. It asks for two more workers.
+    let second_parent = mount_sse_once_match(
+        &server,
+        move |request: &wiremock::Request| {
+            has_call_output(request, "call-a") && !has_call_output(request, "call-c")
+        },
+        sse(vec![
+            ev_response_created("resp-adaptive-second"),
+            spawn_call("call-c", TASK_C),
+            spawn_call("call-d", TASK_D),
+            ev_completed("resp-adaptive-second"),
+        ]),
+    )
+    .await;
+    mount_worker_answer(&server, TASK_C, "call-c", ANSWER_C).await;
+    mount_worker_answer(&server, TASK_D, "call-d", ANSWER_D).await;
+    // Parent, request 3: resumed with all four outputs, and it answers for real.
+    let third_parent = mount_sse_once_match(
+        &server,
+        move |request: &wiremock::Request| has_call_output(request, "call-d"),
+        sse(vec![
+            ev_response_created("resp-adaptive-third"),
+            ev_assistant_message("msg-adaptive-third", "both batches finished"),
+            ev_completed("resp-adaptive-third"),
+        ]),
+    )
+    .await;
+
+    let test = serial_v1(/*max_threads*/ Some(1)).build(&server).await?;
+    let root_id = test.session_configured.thread_id;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    test.start_text_turn(ADAPTIVE_PROMPT).await?;
+
+    // Batch one: A alone, then B alone.
+    let worker_a = next_created(&mut created).await;
+    let worker_a_thread = test.thread_manager.get_thread(worker_a).await?;
+    expect_no_launch_until_worker_ends(&mut created, worker_a_thread.as_ref()).await;
+    let worker_b = next_created(&mut created).await;
+    assert_ne!(worker_a, worker_b);
+    let worker_b_thread = test.thread_manager.get_thread(worker_b).await?;
+    expect_no_launch_until_worker_ends(&mut created, worker_b_thread.as_ref()).await;
+
+    // The first batch's two outputs are what produced the second batch: the resume reaches the wire
+    // with only those two outputs, no worker of the first batch is still live at that moment, and
+    // no third worker exists yet. A worker launch is downstream of this request being answered, so
+    // an empty creation queue here is a causal statement, not a timed one.
+    second_parent.wait_for_request(/*index*/ 0).await;
+    assert_eq!(
+        test.thread_manager.list_thread_ids().await,
+        vec![root_id],
+        "the parent was resumed while a worker of the first batch still held a slot"
+    );
+    assert_no_further_launch(&mut created);
+    let second_requests = second_parent.requests();
+    assert_eq!(
+        second_requests.len(),
+        1,
+        "the first batch resumes the parent exactly once"
+    );
+    assert_eq!(
+        captured_output_ids(&second_requests[0]),
+        vec!["call-a", "call-b"]
+    );
+
+    // Batch two: C alone, then D alone. A leaked slot would answer these spawns with the capacity
+    // error instead of launching them, so `next_created` itself is the capacity assertion.
+    let worker_c = next_created(&mut created).await;
+    assert_ne!(worker_a, worker_c);
+    assert_ne!(worker_b, worker_c);
+    let worker_c_thread = test.thread_manager.get_thread(worker_c).await?;
+    expect_no_launch_until_worker_ends(&mut created, worker_c_thread.as_ref()).await;
+    let worker_d = next_created(&mut created).await;
+    assert_ne!(worker_a, worker_d);
+    assert_ne!(worker_b, worker_d);
+    assert_ne!(worker_c, worker_d);
+
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    assert_no_further_launch(&mut created);
+
+    // The turn ended with one follow-up after the second batch: four deferred calls, two parent
+    // resumes, no retry loop.
+    let third_requests = third_parent.requests();
+    assert_eq!(
+        third_requests.len(),
+        1,
+        "the second batch must resume the parent exactly once"
+    );
+    assert_eq!(
+        captured_output_ids(&third_requests[0]),
+        vec!["call-a", "call-b", "call-c", "call-d"],
+        "the second resume carries every call of both batches, in source order"
+    );
+
+    let outputs = recorded_outputs(&test).await;
+    assert_one_output_per_call(&outputs, &["call-a", "call-b", "call-c", "call-d"]);
+    for (call_id, answer) in [
+        ("call-a", ANSWER_A),
+        ("call-b", ANSWER_B),
+        ("call-c", ANSWER_C),
+        ("call-d", ANSWER_D),
+    ] {
+        let text = outputs
+            .iter()
+            .find(|(id, _)| id == call_id)
+            .map(|(_, text)| text.clone())
+            .unwrap_or_default();
+        assert!(
+            !text.contains(CAPACITY_ERROR),
+            "{call_id} hit the capacity limit: {text}"
+        );
+        assert!(
+            text.contains("completed") && text.contains(answer),
+            "{call_id} should carry its own joined result: {text}"
+        );
+    }
+    assert_eq!(
+        test.thread_manager.list_thread_ids().await,
+        vec![root_id],
+        "both batches must release every worker they joined"
+    );
+
+    Ok(())
+}
+
+/// Fixture "fast completion, delayed stream ending, steering, mixed tools, duplicate completion"
+/// (plan Milestone 5), the steering half: the user steers the turn while the head worker's own
+/// inference is still open, so the drain is provably parked inside that worker's join at the moment
+/// the new input lands. The drain reads steering as a reason to stop admitting, so the queued calls
+/// must be closed with their own outputs and never launched, and the turn must settle instead of
+/// hanging or restarting the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serial_local_steer_while_the_head_worker_runs_stops_admission() -> Result<()> {
+    let server = start_mock_server().await;
+    mount_sse_once_match(
+        &server,
+        move |request: &wiremock::Request| {
+            body_contains(request, STEER_PROMPT) && call_output_ids(request).is_empty()
+        },
+        sse(vec![
+            ev_response_created("resp-steer-parent"),
+            spawn_call("call-a", TASK_A),
+            spawn_call("call-b", TASK_B),
+            spawn_call("call-c", TASK_C),
+            ev_completed("resp-steer-parent"),
+        ]),
+    )
+    .await;
+    // Worker A's inference is held open for HEAD_STALL_SECS, so the drain cannot have reached the
+    // second entry yet; nothing at all is mounted for B and C, which is what makes a launch of
+    // either of them visible as a request the mock cannot answer rather than as a silent pass.
+    mount_worker_stall_for(
+        &server,
+        TASK_A,
+        "call-a",
+        Duration::from_secs(/*secs*/ HEAD_STALL_SECS),
+    )
+    .await;
+
+    let test = serial_v1(/*max_threads*/ Some(1)).build(&server).await?;
+    let root_id = test.session_configured.thread_id;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    test.start_text_turn(STEER_PROMPT).await?;
+
+    let worker_a = next_created(&mut created).await;
+    let worker_a_thread = test.thread_manager.get_thread(worker_a).await?;
+    wait_for_event_with_timeout(
+        worker_a_thread.as_ref(),
+        |event| matches!(event, EventMsg::TurnStarted(_)),
+        COMPLETION_BOUND,
+    )
+    .await;
+
+    // The steer, while the head worker is provably still running.
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: STEER_TEXT.into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+
+    let terminal = wait_for_event_with_timeout(
+        &test.codex,
+        |event| matches!(event, EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_)),
+        Duration::from_secs(/*secs*/ HEAD_STALL_SECS + 15),
+    )
+    .await;
+
+    let outputs = recorded_outputs(&test).await;
+    let launched: Vec<ThreadId> = {
+        let mut seen = vec![worker_a];
+        while let Ok(thread_id) = created.try_recv() {
+            seen.push(thread_id);
+        }
+        seen
+    };
+    let text = |id: &str| {
+        outputs
+            .iter()
+            .find(|(recorded, _)| recorded == id)
+            .map(|(_, body)| body.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        launched.len(),
+        1,
+        "the steer did not stop admission of the queued workers: {launched:?}"
+    );
+    assert_eq!(
+        outputs
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["call-a", "call-b", "call-c"],
+        "one output per recorded call: {outputs:?}"
+    );
+    assert!(
+        text("call-a").contains("interrupted") || text("call-a").contains("uncertain"),
+        "the worker that was running when the user steered must be reported: {}",
+        text("call-a")
+    );
+    for id in ["call-b", "call-c"] {
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|(recorded, _)| recorded == id)
+                .count(),
+            1,
+            "call {id} needs exactly one output: {outputs:?}"
+        );
+        assert!(
+            text(id).contains("aborted before dispatch"),
+            "{id} was queued behind the steer and must be closed without dispatch: {}",
+            text(id)
+        );
+    }
+    assert_eq!(
+        test.thread_manager.list_thread_ids().await,
+        vec![root_id],
+        "the head worker must be released even though the batch was cut short: {terminal:?}"
+    );
 
     Ok(())
 }
