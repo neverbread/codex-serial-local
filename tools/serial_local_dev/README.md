@@ -70,6 +70,7 @@ as a FAIL row in `verify_backend.ps1`.
 | `launch.ps1` | starts the mock, exports `CODEX_HOME`, opens the disposable Code window |
 | `mock_responses_server.py` | loopback Responses API mock + JSONL request log + `--self-test` |
 | `verify_backend.ps1` | the proof: process identity, version, mock log, CODEX_HOME writes, extension-host log, sockets |
+| `g13_two_process.py` | gate G13: runs N app-server processes against one mock endpoint and reports peak concurrent generations, per-process peaks, and PID + socket proof of the process topology |
 | `cleanup.ps1` | restores the setting, stops only what this kit started, deletes the disposable paths |
 
 ## Runbook
@@ -143,9 +144,11 @@ Then, for the multi-agent shape, relaunch the mock with a scripted batch:
 - **`-Link` makes hard links** into `target\debug`. Fast, but a rebuild replaces
   the bytes under the staged name too; the default is a real copy.
 - **The mock is not a model.** It scripts text and tool calls, so it proves
-  plumbing (G2) and request/concurrency accounting, not inference behaviour. G13's
-  cross-process exclusion and G14's real-local-model run still need a real
-  endpoint.
+  plumbing (G2) and request/concurrency accounting, not inference behaviour.
+  `g13_two_process.py` settles G13's concurrency question against the mock (peak
+  equals the number of app-server processes, never 1); what still needs a real
+  endpoint is G14's real-model run and any claim that a server-side one-generation
+  queue holds peak 1 across processes.
 
 ## Layouts the fork accepts
 

@@ -130,10 +130,10 @@ Hard forks the plan leaves open, which must be decided before M2 code:
 | G11 | Diagnostics | **passed**: `SerialBatchStats` (`core/src/session/serial_batch.rs:397-451`) with recorded/pending/running/settled/skipped, sealed, workers joined/released, approval-wait, model requests started/ended, **client attempts vs generations actually started**, peak active generations and a 24-event static-label trail; `generation_gate_stats()` gained `attempts` and `generations_started` (`serial_generation.rs:137,141`, invariant `attempts >= admitted >= generations_started`). Atomics only on the hot path; batch resolved once per gated admission (`client.rs:833-840`); generation-start counted at the first event off the wire (`client.rs:3533-3568`). A test plants markers in a prompt, a tool output and a header value and asserts none appears in either stats struct | done |
 | G17 | Interrupt vs drain teardown (found by G10/G11) | **passed**: `Op::Interrupt` gave the turn task 100 ms (`core/src/tasks/mod.rs:88`) then hard-aborted it, while the drain's worker release is bounded by 10s — an abort landing inside that wait left recorded `function_call`s with **no** output and a slot unreleased. Fixed without touching the grace window: the batch, not the drain's locals, owns outstanding calls (`pop_entry` pops and installs `current` under one lock hold, `serial_batch.rs:346`), a worker release is *claimed* and deferred behind the queued outputs (`turn.rs:3600-3619`, `:3676-3688`), and `settle_interrupted_serial_batch` (`serial_batch.rs:752`, called from `handle_task_abort` at `tasks/mod.rs:1412`) closes every outstanding call and frees claimed workers after a forced teardown. History first, capacity second; a release that cannot finish is reported as possibly-held, never silently retried. `serial_local_stop_during_second_worker` is now aimed at a known point in the drain (worker B's mock held 60s) rather than racing load: **10/10 repeats**, and `serial_local_stop_releases_capacity_for_the_next_turn` proves the next turn's spawn at capacity 1 launches | done |
 | G12 | Test matrix | the plan's eight fixtures as Cargo test targets with latches and bounded timeouts, plus a `serial_local`-prefixed filter that provably selects tests | test |
-| G13 | Cross-process exclusion | two app-server processes against one local endpoint, peak server generation 1, with the process topology proven; or the guarantee narrowed in writing | research + core |
+| G13 | Cross-process exclusion | **narrowed in writing, measured 2026-12-18** — see the "G13: the gate is per process" section. The guarantee is now **one active generation per endpoint per process**, and the cross-process half is explicitly not claimed. Established from the code: `generation_gate()` takes the gate from `gate_registry()` (`serial_generation.rs:510`, `:502`), a `static OnceLock<Mutex<HashMap<String, Arc<GenerationGate>>>>`, and each gate owns one `tokio::sync::Semaphore::new(SERVICE_PERMITS)` (`:249`); the module touches no file, named object, socket or registry API, so N app-server processes hold N independent permits for one endpoint. Measured with `tools/serial_local_dev/g13_two_process.py` against `mock_responses_server.py:55777`, peak re-derived from the JSONL by an interval sweep: serial_local, **2 processes → peak 2** (PIDs 1072/5012, each with one ESTABLISHED socket to :55777 at the overlap), **3 processes → peak 3**, every process itself capped at 1; a 3-call spawn batch in one process ran 5 generations strictly one at a time. Native control, same topology: **peak 5**, 4 of them from one process — the gate is mode-gated and inert by default. No OS object was added: none can carry this permit's lifetime soundly (see the section), and a participant-only gate cannot bound an endpoint other clients dial | evidence |
 | G14 | Panel acceptance | the plan's six panel scenarios with mock inference, then a real local-model run reading three marker files, with the parent proven to emit multiple calls in one response | blocked on G0-G2 and on a human at the panel |
 | G15 | Delivery, rollback, handback | **partial**: the change is delivered as six reviewable commits on `codex/serial-subagent-plan`, pushed to `origin` (`ba4a0409ab` docs/harness, `e7b6be5edd` config mode, `f57a2fde18` join+release, `89282a9e40` generation gate, `ab7aae6ab5` serial batch, `a9efb5ab98` guardian route). Only the tip is build- and test-verified; the intermediate commits are gate-coherent but were not individually compiled. Still open: the VS Code user guide, a rollback exercised in the disposable profile, and panel evidence. Scratch `.out`/`.err` files and one `.snap.new` byproduct were deliberately left uncommitted | in progress |
-| G18 | Linux coverage | **not started**: `tool_parallelism`, `abort_tasks`, `approvals`, `guardian_review*`, `request_permissions*`, `hooks*`, `extension_sandbox` are unix-only and never ran here. Pushing this branch triggers no workflow — `blocking-ci` runs on `pull_request` and `push: [main]`, `rust-ci-full` on `push: ["**full-ci**"]` branches plus `workflow_dispatch`. Either open a PR against the fork's `main` or push a branch whose name contains `full-ci` | CI |
+| G18 | Linux coverage | **measured on Windows at tip, still not closed.** Ran `cargo test --test all <filter>` twice each with `RUST_MIN_STACK=134217728` (the env the merge-base baseline used — without it the core binary dies with `STATUS_STACK_OVERFLOW`, so set it). All seven suites named before are compiled **out** on Windows: only `tool_parallelism` and `guardian_review` carry a whole-file `#![cfg(not(target_os = "windows"))]`, but `abort_tasks` (`mod.rs:41`), `approvals` (`:58`), `extension_sandbox` (`:94`), `hooks`/`hooks_executor`/`hooks_mcp`/`interrupt_hooks` (`:131,133,135,140`) and `request_permissions`/`request_permissions_tool` (`:202,204`) are gated at their `mod` declaration, so **0 tests from any of them exist in the Windows binary** — confirmed by `-- --list` (5185 core tests, none under those module paths) and by the same absence in the merge-base `all_list.txt`. Filters that returned 0 tests in every `all` target on both runs: `abort_tasks`, `extension_sandbox`, `request_permissions_tool`, `hooks_executor`, `hooks_mcp`, `interrupt_hooks`. What those filters did select — tests in *other* modules whose names contain the substring, plus `codex-app-server`'s own `all` target (1858 tests, never baselined): `approvals` app-server 10/10 pass, core 6 pass/2 fail; `hooks` app-server 18/18 pass, core 0/10 fail; `request_permissions` app-server 2 pass/8 fail, core 2 pass/2 fail. Failure sets identical across both runs. All 12 core failures match merge-base names in `n:\Code\BASELINE-LOGS/all_full_failed.txt` → **pre-existing**. The 8 `suite::v2::request_permissions::*` failures have no baseline name to match, and each one logs `failed to spawn code-mode host …\codex-code-mode-host.exe: host executable was not found` — that target cannot build on this box (v8 symlink 1314), and the branch touches only `core`, `config`, `memories`, `thread-manager-sample`. Remaining Linux-only gap unchanged: the previously recorded pair `tool_parallelism` (7 tests) and `guardian_review` (20 tests), plus now-named `abort_tasks`, `approvals`, `extension_sandbox`, `hooks*`, `request_permissions*` — same gate, same missing run. Pushing this branch triggers no workflow — `blocking-ci` runs on `pull_request` and `push: [main]`, `rust-ci-full` on `push: ["**full-ci**"]` branches plus `workflow_dispatch`. Either open a PR against the fork's `main` or push a branch whose name contains `full-ci` | CI |
 
 ## Operating rules
 
@@ -245,15 +245,138 @@ is still unverified against a pristine HEAD**; a clean-tree baseline run is owed
   delivery path, V1 injects a fragment without a turn — so every runtime needs
   its own batch test, not just a V1 one.
 
+## G13: the gate is per process — what is and is not guaranteed (measured 2026-12-18)
+
+The plan's acceptance line is "at most one active generation … test across windows
+and processes" (`SERIAL_SUBAGENT_PLAN.md:24`). That test fails today, and it fails
+by construction, so the guarantee is narrowed here instead of claimed.
+
+**Mechanism, read out of the code.** `generation_gate()` (`core/src/serial_generation.rs:510`)
+takes the gate for a `service_key` from `gate_registry()` (`:502`), a
+`static OnceLock<Mutex<HashMap<String, Arc<GenerationGate>>>>`. A `OnceLock`
+static has one instance per **OS process**, and each `GenerationGate` holds one
+`tokio::sync::Semaphore::new(SERVICE_PERMITS)` (`:249`) — an in-process object.
+The module imports no file, named-object, socket or shared-memory API, and no
+other crate mediates admission. Two app-server processes therefore open two
+independent permits for the same endpoint. The gate is only consulted when the
+client was built with `with_serial_generation_gate(true)` from
+`agents.subagent_execution_mode = "serial_local"` (`client.rs:805`, callers
+`session/session.rs:2103` and `memories/write/src/runtime.rs:355`); otherwise
+`admit_generation` returns `Send(None)` at `client.rs:830` without touching the
+registry.
+
+**Measured.** Harness `tools/serial_local_dev/g13_two_process.py` (added with this
+row) starts N `codex-app-server.exe` processes against one `mock_responses_server.py`
+on `127.0.0.1:55777`, each `--strict-config`, each tagged with its own
+`x-g13-proc` header so every request names the process that dialled it, and each
+driven over stdio JSON-RPC (`initialize` → `thread/start` → `turn/start`). The
+peak is re-derived independently by sweeping the JSONL request/stream_end
+intervals, and at the first instant the mock reports two generations open the
+harness records every process's PID, `tasklist` proof the PID is alive, and its
+ESTABLISHED TCP peers. One open stream is one generation: the generated
+`config.toml` pins `request_max_retries = 0` and `stream_max_retries = 0`, so a
+row pair cannot be a transport retry. Binary: `codex-rs/target/debug/codex-app-server.exe`
+(2026-12-18 18:13, after the feature commits). Because every process runs
+`--strict-config` and reaches `initialize ok`, the run also proves that binary
+accepts `[agents] subagent_execution_mode = "serial_local"` — the older
+`target/debug/codex.exe` (2026-12-17 23:29) does not and would silently fall back
+to defaults.
+
+| run | processes | config | generations at the endpoint | peak concurrent | per process |
+| --- | --- | --- | --- | --- | --- |
+| one 3-call spawn batch, hold 4s | 1 | serial_local | 5 | **1** | 1 |
+| plain turns, hold 8s | 2 | serial_local | 2 | **2** | 1 each |
+| plain turns, hold 8s | 3 | serial_local | 3 | **3** | 1 each |
+| one 3-call spawn batch, hold 5s | 2 | serial_local | 6 (parent + 3 children + parent re-sample, + 1 from the other process) | **2** | 1 each |
+| one 3-call spawn batch, hold 4s | 2 | default native (no `[agents]` table) | 8 | **5** | 4 and 1 |
+
+Process topology for the 2-process run: PIDs 1072 and 5012, both `os_pid_alive:
+true` at the sample where the mock reported `active: 2`, one ESTABLISHED socket
+each to `127.0.0.1:55777` (local ports 59002 and 59010). Spawn-heavy detail: the
+three child threads' rollouts were created 5s apart inside one process, and that
+process's 5 generations never overlapped — so the **in-process** gate is doing
+its job, and the last row is the control that proves it: with the mode left at
+default the same topology reaches 5 concurrent, 4 of them from a single process.
+
+**Guaranteed.** Inside one app-server process: at most one generation at a time
+per physical endpoint (keyed by the scheme-folded origin `service_key`), covering
+the parent, every child session, the blocking approval reviewer, background
+compaction and the detached memories client; retries are separate admissions; the
+wait queue is FIFO and a dropped or cancelled request leaves it.
+
+**Not guaranteed.** Anything across processes. Two VS Code windows are two
+app-server processes, and each holds its own permit, so the endpoint sees up to
+one generation per live process at once — measured 2 at two processes and 3 at
+three. Nothing detects it either: `generation_gate_stats()` only sees this
+process's counters, so a panel rendering gate G11's counters can read "active 1"
+while the server is mid-second-decode.
+
+**What that means for a user of `serial_local`.** Use one local endpoint per
+app-server process, or one app-server process per endpoint. Concretely: keep one
+VS Code window per local model endpoint, or give each window its own endpoint (a
+separate port or a separate server instance). The alternative the plan already
+names (`SERIAL_SUBAGENT_PLAN.md:115`) is to let the endpoint itself hold the
+queue — a server configured to admit one decode at a time bounds every client
+including non-participating ones, and Codex's gate then means Codex never *depends*
+on that queue. No such server has been run here: that measurement belongs to G14
+and its acceptance number is the server's own admission count, not Codex's counter.
+
+**Why no OS object was added in this change.** Every candidate breaks one hard
+requirement, and the break is in the codebase's permit lifetime, not in the
+syscall:
+
+- *Named semaphore, max count 1.* Windows does not restore a semaphore count when
+  a process exits holding it, so a killed or crashed app-server leaks the only
+  slot permanently. No in-process observer can tell a leaked slot from a busy
+  one, which is a panel that never generates again.
+- *Named mutex.* Abandonment is keyed to the owning **thread**, but the release
+  point here is `Drop` of `GenerationPermit` (`serial_generation.rs:414-442`)
+  inside the transport mapper task (`client.rs:3505`, terminal arms `:3531-3552`)
+  — not the thread that would have taken a kernel wait. If that blocking thread
+  goes away while the generation is live, the mutex is silently free while the
+  stream is still open; the next process learns only via `WAIT_ABANDONED`, after
+  the overlap already happened. Mutex waiters are also not FIFO, so the fairness
+  the module documents would hold in-process and be lost between processes.
+- *Byte-range lock / `flock`* (the pattern the repo already uses at
+  `app-server-daemon/src/backend/windows.rs:267` and `pid.rs:677`) *is*
+  crash-released, but only as a non-blocking try-lock. A waiting generation would
+  have to poll, and ordering would have to be layered on as a lease protocol with
+  its own crash windows and a liveness check that compares process start times
+  (`pid.rs` does exactly that for a daemon reservation). With leases, fairness and
+  crash recovery, that is a broker on the request path of every serial turn, not
+  a permit.
+
+Cancellability is independent of the object and equally hard: today an abandoned
+request leaves the queue because `acquire_owned` is cancellation-safe and the
+caller drops the future (`serial_generation.rs:326-347`, `client.rs:818-821`).
+No kernel wait on any of these objects can be dropped along with the future.
+
+**Follow-up if G13 is reopened as code.** The plan's other option (`SERIAL_SUBAGENT_PLAN.md:115`):
+one machine-local broker that owns the queue — a loopback unix socket or named
+pipe that answers "may I generate" in arrival order, holds nothing while a
+person, a tool or a child is in the loop, releases when the transport ends, and
+treats a disconnected client as an ended generation. It would have to provide
+what the current module cannot express: crash-released leases, fairness across
+processes, attribution of an abandoned generation, and an honest statement that
+non-participating clients (a `codex exec`, a different Codex build, a `curl`) are
+outside it — which is why only a server-side queue can ever make "peak server
+generation 1" true. The cheap intermediate, not built here, is detection rather
+than exclusion: a participant count in `generation_gate_stats()` so the panel can
+show "N processes are gated on this endpoint" instead of silently showing 1.
+
 ## Blocked on the user
 
 - G2b and G14 need a human at the panel: launching a disposable VS Code instance
   is scriptable (`tools/serial_local_dev/launch.ps1`), but reading the webview,
   pressing Stop and answering an approval prompt are not.
-- G13 and G14 need a real local model endpoint, or explicit acceptance that they
-  ship marked unverified. Decided 2026-12-17: mock endpoints for all scheduling
-  tests now, the real-model procedure delivered as a scripted checklist and
-  marked unverified until an endpoint exists.
+- G14 needs a real local model endpoint, or explicit acceptance that it ships
+  marked unverified. Decided 2026-12-17: mock endpoints for all scheduling tests
+  now, the real-model procedure delivered as a scripted checklist and marked
+  unverified until an endpoint exists. G13 is no longer waiting on this: its
+  cross-process half is narrowed in writing against a two- and three-process mock
+  measurement ("G13: the gate is per process"), which is the evidence class a mock
+  can produce. What only a real endpoint can still answer is whether a
+  server-side one-generation queue holds peak 1 across processes — that is G14.
 
 ## G2 dev harness (built, not yet run against the panel)
 

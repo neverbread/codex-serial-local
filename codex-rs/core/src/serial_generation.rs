@@ -68,9 +68,20 @@
 //!
 //! # Not covered here
 //!
-//! Cross-process exclusion (two VS Code windows, two app-server processes) is gate G13; an OS
-//! lease can sit behind `generation_gate()` later without changing any caller. The counters
-//! are exposed now so gate G11 can render them; nothing here logs request content.
+//! The registry is a process-wide static and the permit is a `tokio` semaphore, so what this
+//! module guarantees is **one active generation per endpoint per process**, not per machine. Two
+//! app-server processes - what two VS Code windows are - each take their own permit on one
+//! endpoint: measured peak 2 concurrent generations at two processes and peak 3 at three, against
+//! an endpoint that counts open streams (`tools/serial_local_dev/g13_two_process.py`). Gate G13 is
+//! narrowed in writing rather than closed - see `docs/SERIAL_SUBAGENT_GATES.md`, "G13: the gate is
+//! per process" - because no OS object available here can carry *this* permit's lifetime
+//! crash-safely (a semaphore count leaks on process exit, a mutex is abandoned per thread rather
+//! than per stream, a byte-range lock has no cancellable queue), and a gate that only
+//! participants honour cannot bound an endpoint other clients dial. A machine-local arbiter or a
+//! one-generation server queue is the follow-up; either could sit behind `generation_gate()`
+//! without changing a caller. Note that a second process's generations are invisible to
+//! [`generation_gate_stats`], so a rendered counter can read `active: 1` while the service is
+//! mid-second-decode. Nothing here logs request content.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
