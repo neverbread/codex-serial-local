@@ -688,15 +688,15 @@ async fn recorded_outputs(test: &TestCodex) -> Vec<(String, String)> {
 /// second spawn would come back with `limit reached` instead of a worker, or the replayed history
 /// would be illegal for the model.
 ///
-/// What this does **not** claim, and what the measured behaviour rules out today: that the batch
-/// semantics survive the restart. `resumed.config.subagent_execution_mode` comes back `Native`
-/// (asserted below), because a resume rebuilds the thread from the configuration recorded in its
-/// rollout, and the mode is not part of that record. So the resumed turn's spawn is dispatched the
-/// ordinary eager way and its recorded output is the spawn handler's own acknowledgment, with no
-/// joined `status`. The assertion is deliberately pinned to the measured value: if a later change
-/// carries the mode across a resume, this test fails and the resume fixture can be extended to the
-/// drain instead of only to history and capacity. See the G12 row of
-/// `docs/SERIAL_SUBAGENT_GATES.md`.
+/// What this does **not** claim: that the batch semantics survive the restart. In THIS fixture
+/// `resumed.config.subagent_execution_mode` comes back `Native` (asserted below) and the resumed
+/// turn dispatches eagerly, because `TestCodexBuilder::prepare_config` swaps its `with_config`
+/// mutators out (`test_codex.rs:1111`) on the first build, so reusing one builder for a restart
+/// silently drops everything the test set by mutation - the mode included. That is a fixture
+/// artifact, not production behaviour: the next test,
+/// `serial_local_v1_resume_from_home_config_keeps_the_mode`, sources the same mode from
+/// `config.toml` with a fresh builder and both the mode and the drain survive the restart. See
+/// the G12 row of `docs/SERIAL_SUBAGENT_GATES.md`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serial_local_v1_resume_after_a_settled_batch_admits_the_next_worker() -> Result<()> {
     let server = start_mock_server().await;
@@ -748,7 +748,8 @@ async fn serial_local_v1_resume_after_a_settled_batch_admits_the_next_worker() -
     assert_eq!(
         resumed.config.subagent_execution_mode,
         SubagentExecutionMode::Native,
-        "measured: a resume does not carry `subagent_execution_mode`; see this test's doc comment"
+        "measured in THIS fixture: the builder's mutators were drained by the first build, so the \
+         restart lost the mode; see this test's doc comment"
     );
     assert_eq!(
         resumed.thread_manager.list_thread_ids().await,
@@ -810,6 +811,152 @@ async fn serial_local_v1_resume_after_a_settled_batch_admits_the_next_worker() -
     assert!(
         !live_after.contains(&worker_id),
         "the replayed batch's worker came back live: {live_after:?}"
+    );
+
+    Ok(())
+}
+
+/// The shipped way to turn the mode on: a key in `$CODEX_HOME/config.toml`, read by the real
+/// config loader. `TestCodexBuilder::prepare_config` runs the same `ConfigBuilder` an app-server
+/// process runs, pointed at the fixture's disposable home, so what lands in `Config` here is what
+/// the panel's `Config` would hold - no in-memory mutation involved.
+fn write_serial_local_config_toml(home: &std::path::Path) {
+    std::fs::write(
+        home.join("config.toml"),
+        "[agents]\nsubagent_execution_mode = \"serial_local\"\nmax_concurrent_threads_per_session = 1\n",
+    )
+    .expect("write config.toml into the fixture CODEX_HOME");
+}
+
+/// `v1_builder()` with the mode and the capacity limit coming only from that file. The model
+/// override stays a builder mutator because it pins which catalog entry the fixture may use; it
+/// carries no part of the mode under test.
+fn v1_serial_builder_from_home_config() -> TestCodexBuilder {
+    test_codex()
+        .with_model_info_override("gpt-5.5", |model| {
+            model.multi_agent_version = Some(MultiAgentVersion::V1);
+        })
+        .with_pre_build_hook(write_serial_local_config_toml)
+}
+
+/// The same resume as `serial_local_v1_resume_after_a_settled_batch_admits_the_next_worker`, but
+/// with the mode sourced the way a user sources it - `config.toml` in `CODEX_HOME` - and a
+/// *fresh* builder for the resume, which is the shape of an app-server process restart.
+///
+/// It settles the open question behind that test's `Native` reading. A `TestCodexBuilder` drains
+/// its `with_config` mutators inside `prepare_config` (`swap(&mut self.config_mutators, ..)`), so
+/// reusing one builder for a restart silently drops everything that testbed set by mutation: the
+/// `Native` there is an artifact of the fixture, not a statement about production. Here nothing
+/// mutates the mode, so if the value survives a resume at all, it survives this.
+///
+/// Proven here, on the resolved `Config` and then on behaviour: the resumed thread's
+/// `subagent_execution_mode` is still `SerialLocal`, and its spawn is dispatched by the drain, so
+/// the recorded `function_call_output` carries the merged `status` and the worker's answer rather
+/// than the spawn handler's bare acknowledgment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serial_local_v1_resume_from_home_config_keeps_the_mode() -> Result<()> {
+    let server = start_mock_server().await;
+    mount_parent_spawn_turn(
+        &server,
+        FIRST_PROMPT,
+        "call-first",
+        V1_NAMESPACE,
+        json!({ "message": FIRST_TASK, "fork_context": false }),
+    )
+    .await;
+    mount_worker_answer(&server, FIRST_TASK, "call-first", FIRST_ANSWER).await;
+
+    let test = v1_serial_builder_from_home_config().build(&server).await?;
+    assert_eq!(
+        test.config.subagent_execution_mode,
+        SubagentExecutionMode::SerialLocal,
+        "the real loader resolved `agents.subagent_execution_mode` out of config.toml"
+    );
+    assert_eq!(
+        test.config.agent_max_threads,
+        Some(/*max_threads*/ 1),
+        "`agents.max_concurrent_threads_per_session = 1` resolved to one worker slot"
+    );
+
+    let root_id = test.session_configured.thread_id;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    test.submit_text_turn(FIRST_PROMPT).await?;
+    let worker_id = created_thread(&mut created).await;
+    let first_before_resume = recorded_outputs(&test)
+        .await
+        .into_iter()
+        .find(|(id, _)| id == "call-first")
+        .map(|(_, body)| body)
+        .unwrap_or_default();
+    assert!(
+        first_before_resume.contains("completed") && first_before_resume.contains(FIRST_ANSWER),
+        "the batch ran through the drain before the restart: {first_before_resume}"
+    );
+
+    // A second builder over the same home: a new process would read the same config.toml.
+    let mut resume_builder = v1_serial_builder_from_home_config();
+    let resumed = resume_builder.restart(&server, &test).await?;
+    assert_eq!(
+        resumed.session_configured.thread_id, root_id,
+        "the resume restores the same thread"
+    );
+    assert_eq!(
+        resumed.config.subagent_execution_mode,
+        SubagentExecutionMode::SerialLocal,
+        "a config-sourced mode survives the resume"
+    );
+    assert_eq!(
+        resumed.thread_manager.list_thread_ids().await,
+        vec![root_id],
+        "the resumed session carries no live worker from the batch it replayed"
+    );
+
+    // The behavioural half: the resumed turn's spawn must be drained, not dispatched eagerly.
+    mount_parent_spawn_turn(
+        &server,
+        SECOND_PROMPT,
+        "call-second",
+        V1_NAMESPACE,
+        json!({ "message": SECOND_TASK, "fork_context": false }),
+    )
+    .await;
+    mount_worker_answer(&server, SECOND_TASK, "call-second", SECOND_ANSWER).await;
+    let mut resumed_created = resumed.thread_manager.subscribe_thread_created();
+    resumed.submit_text_turn(SECOND_PROMPT).await?;
+    let second_worker = created_thread(&mut resumed_created).await;
+    assert_ne!(second_worker, worker_id);
+
+    let outputs = recorded_outputs(&resumed).await;
+    let ids: Vec<&str> = outputs.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["call-first", "call-second"],
+        "the replayed call keeps one output and the new call gets one: {outputs:?}"
+    );
+    let second_output = outputs
+        .iter()
+        .find(|(recorded, _)| recorded == "call-second")
+        .map(|(_, body)| body.clone())
+        .unwrap_or_default();
+    assert!(
+        !second_output.contains(CAPACITY_ERROR),
+        "the resumed turn's spawn hit the capacity limit: {second_output}"
+    );
+    assert!(
+        second_output.contains("agent_id")
+            && second_output.contains("\"status\"")
+            && second_output.contains("completed")
+            && second_output.contains(SECOND_ANSWER),
+        "the resumed turn's spawn went through the drain, so its output carries the joined \
+         `status` and `answer`: {second_output}"
+    );
+    assert!(
+        resumed
+            .thread_manager
+            .list_thread_ids()
+            .await
+            .contains(&root_id),
+        "the drain released the worker it joined and left the root loaded"
     );
 
     Ok(())
