@@ -19,7 +19,8 @@ as a FAIL row in `verify_backend.ps1`.
 
 1. **`chatgpt.cliExecutable` must be in the instance's user settings file.** The
    installed extension declares it `"scope": "application", "restricted": true`
-   (`openai.chatgpt-26.1215.22330-win32-x64\package.json`), and VS Code resolves
+   (`openai.chatgpt-26.1215.40051-win32-x64\package.json`, re-read 2026-12-19; the
+   2026-12-17 read was `26.1215.22330`), and VS Code resolves
    application-scoped settings from user settings only, not per profile or per
    folder. I confirmed the declaration locally but not the resolution rule (no
    docs fetched here), which is why this kit uses `code --user-data-dir <dir>`:
@@ -56,18 +57,20 @@ as a FAIL row in `verify_backend.ps1`.
    `--version` shows `0.0.0` only because we write `0.0.0`. Copying the donor's
    `0.179.0` there would fake the evidence.
 8. `Get-NetTCPConnection`, `curl.exe` and `python` are on PATH (verified here:
-   Python 3.12.10, curl 8.10.1, `code` 1.141.0 at
-   `C:\Users\B\AppData\Local\Programs\Microsoft VS Code\bin`).
+   Python 3.12.10, curl 8.10.1; `code` was 1.141.0 on 2026-12-17 and is 1.151.0 on
+   2026-12-19, `code --help` still lists `--user-data-dir` and `--extensions-dir`
+   separately, so a disposable user-data dir still loads the installed extension).
 
 ## Files
 
 | file | what it does |
 | --- | --- |
 | `stage_package.ps1` | builds the package dir around the fork exe + writes `codex-package.json`, the disposable `CODEX_HOME`, the scratch workspace, and `state.json` |
-| `config.toml` | template for the disposable CODEX_HOME: one provider, the loopback mock, marker header, `analytics.enabled=false` |
+| `config.toml` | template for the disposable CODEX_HOME: one provider, the loopback mock, marker header, the `[agents] subagent_execution_mode` block that this feature is about, `analytics.enabled=false` |
 | `set_cli_setting.ps1` | writes `chatgpt.cliExecutable` into the disposable instance's settings, recording the previous value |
 | `settings.json` | the same fragment, documented, for hand editing |
 | `launch.ps1` | starts the mock, exports `CODEX_HOME`, opens the disposable Code window |
+| `panel_start.ps1` | **the entry point for gate G14**: preflight (binary currency vs git, the `[agents]` block, the setting, model-vs-namespace, one-window rule, and a live config-load probe of the staged binary), then `launch.ps1`, then the operator briefing. `-PreflightOnly` checks without starting |
 | `mock_responses_server.py` | loopback Responses API mock + JSONL request log + `--self-test` |
 | `verify_backend.ps1` | the proof: process identity, version, mock log, CODEX_HOME writes, extension-host log, sockets |
 | `g13_two_process.py` | gate G13: runs N app-server processes against one mock endpoint and reports peak concurrent generations, per-process peaks, and PID + socket proof of the process topology |
@@ -98,6 +101,29 @@ Then, for the multi-agent shape, relaunch the mock with a scripted batch:
 ```powershell
 .\launch.ps1 -MockMode auto -ToolCalls 3 -MultiAgent v1   # or -MultiAgent v2
 ```
+
+### For gate G14 (panel acceptance), use `panel_start.ps1`
+
+`docs/SERIAL_SUBAGENT_PANEL_RUN.md` is the operator runbook; the short form is
+
+```powershell
+.\stage_package.ps1              # renders [agents] subagent_execution_mode into the home; -Mode native for the control
+.\set_cli_setting.ps1
+.\panel_start.ps1 -PreflightOnly # prove the package; starts nothing
+.\panel_start.ps1                # mock (scripted 3-call batch) + the disposable window
+#  in the window: send the spawn message FIRST (the batch is scripted on /v1/responses #1)
+.\verify_backend.ps1 -RequirePanel -Probe
+.\cleanup.ps1 -DryRun; .\cleanup.ps1
+```
+
+Two traps that void the run rather than just annoying you: run `-Probe` **after**
+the panel turn (the probe is itself one `/v1/responses`, so probing first consumes
+the scripted batch — or start with `-ToolsOnRequest 2`), and keep it to **one**
+window per endpoint, because the generation gate is per process (G13).
+`stage_package.ps1` now records `mode`, `headSha` and `lastSourceCommitUtc` in
+`state.json`, and `panel_start.ps1` FAILs if the staged binary is older than the
+last commit that touched `codex-rs` — the exact mistake that made the 2026-12-17
+binary silently ignore the config key.
 
 `verify_backend.ps1` prints one `PASS`/`FAIL` row per claim:
 
@@ -203,6 +229,34 @@ is not closed until someone records them in the disposable window:
 3. Stop mid-turn ends the turn, and the mock log stops growing;
 4. the model picker / request log agrees on one model (`verify_backend.ps1` prints
    the `model` of every request).
+
+## Checked on 2026-12-19, with a feature-current binary (G14 staging)
+
+Against `HEAD 443e807d53` and a rebuilt `codex-rs\target\debug\codex.exe`
+(2026-12-19 00:53:31, 419,479,552 bytes, `cargo build -p codex-cli --bin codex`,
+5m54s warm), staged with `-Mode serial_local`:
+
+- the staged binary loads the staged `codex-home\config.toml` with the extension's
+  own argv and prints **no** `Invalid configuration; using defaults.` line — the
+  `[agents] subagent_execution_mode` key parses. The only stderr output is the
+  fork's own `` `[features].multi_agent` is deprecated`` notice, which is expected
+  and must not be read as a config failure. Capture: `logs\config-probe-stderr.log`.
+  This closes the user guide §2 caveat, which had only ever been run against the
+  stale 2026-12-17 binary.
+- both mode-specific validation errors are emitted verbatim by a running binary,
+  fatally with `--strict-config` and non-fatally as
+  `Invalid configuration; using defaults. <message>` without it (user guide §5.5
+  was source-only before this).
+- `mock_responses_server.py --self-test` exits 0; its own parallel probe ends at
+  peak 2, which is the instrument proving it can see overlap, not Codex.
+- `verify_backend.ps1 -Probe` against the staged package: exit 0, no FAIL rows,
+  `version 0.0.0` PASS, marker 1/1, **peak 1** — and that 1 comes from the single
+  probe `curl`, so it is not a claim about Codex scheduling. No VS Code window was
+  opened for any of the above; the panel half is still gate G14.
+- `cleanup.ps1 -DryRun` lists only kit-internal paths; the five stock extension
+  app-servers already running on this box (the user's own windows, reading
+  `%USERPROFILE%\.codex\config.toml`, which defines no custom provider) are not
+  touched.
 
 ## Already checked on this machine (2026-12-17)
 

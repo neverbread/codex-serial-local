@@ -45,6 +45,9 @@ param(
     [string]$WorkspaceDir,
     [int]$MockPort = 55599,
     [string]$PackageVersion = '0.0.0',
+    # The mode rendered into the disposable home's [agents] block. serial_local is
+    # what gate G14 tests; native gives the matched control run in a separate home.
+    [ValidateSet('serial_local', 'native')] [string]$Mode = 'serial_local',
     [switch]$Link
 )
 $ErrorActionPreference = 'Stop'
@@ -97,6 +100,7 @@ if (-not $WorkspaceDir) { $WorkspaceDir = Join-Path $PSScriptRoot 'scratch-works
 Write-Host "== G2 staging ==" -ForegroundColor Cyan
 Write-Host ("repo root     : {0}" -f $RepoRoot)
 Write-Host ("fork exe      : {0}" -f $ForkExe)
+Write-Host ("agents mode   : {0}  (rendered into codex-home\config.toml [agents])" -f $Mode)
 if (-not (Test-Path -LiteralPath $ForkExe -PathType Leaf)) {
     Write-Host "Fork codex.exe not built yet (gate G0). Build it first, then re-run:" -ForegroundColor Red
     Write-Host "  cd $RepoRoot\codex-rs"
@@ -104,6 +108,7 @@ if (-not (Test-Path -LiteralPath $ForkExe -PathType Leaf)) {
     exit 1
 }
 $forkItem = Get-Item -LiteralPath $ForkExe
+Write-Host ("fork exe mtime: {0:yyyy-MM-dd HH:mm:ss}  ({1:N0} bytes)" -f $forkItem.LastWriteTime, $forkItem.Length)
 
 # Locate the helper donor.
 if ($HelperSource -eq 'extension') {
@@ -210,7 +215,7 @@ if (-not (Test-Path -LiteralPath $configTemplate)) {
     Write-Host "config.toml template missing next to this script; cannot render CODEX_HOME config." -ForegroundColor Red
     exit 1
 }
-$configText = (Get-Content -LiteralPath $configTemplate -Raw).Replace('__MOCK_PORT__', "$MockPort").Replace('__MARKER__', $marker)
+$configText = (Get-Content -LiteralPath $configTemplate -Raw).Replace('__MOCK_PORT__', "$MockPort").Replace('__MARKER__', $marker).Replace('__MODE__', $Mode)
 $configPath = Join-Path $HomeDir 'config.toml'
 if (Test-Path -LiteralPath $configPath) {
     Copy-Item -LiteralPath $configPath -Destination ($configPath + '.bak') -Force
@@ -227,6 +232,22 @@ if (-not (Test-Path -LiteralPath $markerFile)) {
 Write-Host ("  scratch workspace: {0}" -f $WorkspaceDir)
 
 # --- state ----------------------------------------------------------------
+# Record which commit this package was built against, and when codex-rs last
+# changed, so "is my staged binary feature-current?" is a comparison you can make
+# from state.json instead of a guess (panel_start.ps1 re-checks it on every start).
+$headSha = $null
+$lastSourceCommitUtc = $null
+try {
+    $git = Get-Command git.exe -ErrorAction SilentlyContinue
+    if ($git) {
+        $headSha = (& $git.Source -C $RepoRoot rev-parse --short HEAD | Out-String).Trim()
+        $srcIso = (& $git.Source -C $RepoRoot log -1 --format=%cI -- codex-rs | Out-String).Trim()
+        if ($srcIso) { $lastSourceCommitUtc = ([DateTime]::Parse($srcIso)).ToUniversalTime().ToString('o') }
+    }
+} catch {
+    Write-Host ("  note: could not record git provenance ({0})" -f $_.Exception.Message) -ForegroundColor Yellow
+}
+Write-Host ("git HEAD      : {0}   last codex-rs commit (UTC): {1}" -f $headSha, $lastSourceCommitUtc)
 $state = [ordered]@{
     createdAtUtc   = (Get-Date).ToUniversalTime().ToString('o')
     repoRoot       = $RepoRoot
@@ -248,14 +269,20 @@ $state = [ordered]@{
     mockLog        = (Join-Path $PSScriptRoot 'logs\mock.jsonl')
     marker         = $marker
     packageVersion = $PackageVersion
+    mode           = $Mode
+    configPath     = $configPath
+    headSha        = $headSha
+    lastSourceCommitUtc = $lastSourceCommitUtc
 }
 New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot 'logs') | Out-Null
 Write-Utf8NoBom (Join-Path $PSScriptRoot 'state.json') (($state | ConvertTo-Json -Depth 6) + "`n")
 
 Write-Host ""
-Write-Host "Staged OK. Next (each in the SAME PowerShell session so CODEX_HOME survives):" -ForegroundColor Green
+Write-Host "Staged OK. For the G14 panel run use the two-command form:" -ForegroundColor Green
 Write-Host "  1. .\set_cli_setting.ps1"
-Write-Host "  2. .\launch.ps1                 # starts the mock, then Code with CODEX_HOME set"
-Write-Host "  3. type a message in the Codex panel inside $WorkspaceDir"
-Write-Host "  4. .\verify_backend.ps1"
-Write-Host "  5. .\cleanup.ps1"
+Write-Host "  2. .\panel_start.ps1            # preflight + mock + Code, and it sets CODEX_HOME itself"
+Write-Host "  3. type the spawn message in the Codex panel inside $WorkspaceDir"
+Write-Host "  4. .\verify_backend.ps1 -RequirePanel -Probe"
+Write-Host "  5. close the Code window, then .\cleanup.ps1"
+Write-Host "  (.\launch.ps1 is the same launcher without the G14 preflight/briefing.)"
+Write-Host "  Teardown is .\cleanup.ps1; -DryRun first if you want to see what it would remove."

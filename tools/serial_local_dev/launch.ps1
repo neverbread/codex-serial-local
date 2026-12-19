@@ -16,6 +16,11 @@ param(
     [string]$MockMode,
     [int]$ToolCalls,
     [string]$MultiAgent,
+    # Which /v1/responses request emits the scripted spawn batch. 1 = the first one,
+    # which is the parent turn only if the spawn prompt is your FIRST panel message.
+    [int]$ToolsOnRequest = 1,
+    # How long the mock holds each stream open; keeps generation overlap measurable.
+    [double]$HoldSeconds = 2,
     [string]$CodeCli = 'code'
 )
 $ErrorActionPreference = 'Stop'
@@ -41,8 +46,8 @@ if (-not $SkipMock) {
     $calls = if ($ToolCalls) { $ToolCalls } else { 3 }
     $agents = if ($MultiAgent) { $MultiAgent } else { 'v1' }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $state.mockLog) | Out-Null
-    $mockArgs = '-u "{0}" --port {1} --log "{2}" --mode {3} --tools-on-request 1 --tool-calls {4} --multi-agent {5}' -f `
-        (Join-Path $PSScriptRoot 'mock_responses_server.py'), $state.mockPort, $state.mockLog, $mode, $calls, $agents
+    $mockArgs = '-u "{0}" --port {1} --log "{2}" --mode {3} --tools-on-request {4} --tool-calls {5} --multi-agent {6} --hold-seconds {7}' -f `
+        (Join-Path $PSScriptRoot 'mock_responses_server.py'), $state.mockPort, $state.mockLog, $mode, $ToolsOnRequest, $calls, $agents, $HoldSeconds
     $python = (Get-Command python -ErrorAction SilentlyContinue)
     if (-not $python) { $python = Get-Command py -ErrorAction SilentlyContinue }
     if (-not $python) { Write-Host 'python not on PATH - start mock_responses_server.py yourself, then re-run with -SkipMock.' -ForegroundColor Red; exit 1 }

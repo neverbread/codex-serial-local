@@ -42,6 +42,14 @@ $stagedExe = $state.stagedExe
 $marker = $state.marker
 $created = [DateTime]::Parse($state.createdAtUtc).ToUniversalTime()
 if (-not $MockLog) { $MockLog = $state.mockLog }
+# Provenance of the run, straight from state.json (stage_package.ps1 writes it).
+$stagedItem = if (Test-Path -LiteralPath $state.stagedExe -PathType Leaf) { Get-Item -LiteralPath $state.stagedExe } else { $null }
+Info 'package provenance' ("mode {0} | git HEAD {1} | last codex-rs commit {2} | binary mtime {3} ({4:N0} bytes)`n      staged exe: {5}" -f `
+    $(if ($state.mode) { $state.mode } else { 'unrecorded - re-stage' }), `
+    $(if ($state.headSha) { $state.headSha } else { 'unrecorded' }), `
+    $(if ($state.lastSourceCommitUtc) { $state.lastSourceCommitUtc } else { 'unrecorded' }), `
+    $(if ($stagedItem) { $stagedItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') } else { 'missing' }), `
+    $(if ($stagedItem) { $stagedItem.Length } else { 0 }), $state.stagedExe)
 
 # ---------------------------------------------------------------- 1. process
 $procs = @(Get-CimInstance Win32_Process -Filter "Name='codex.exe'" -ErrorAction SilentlyContinue)
@@ -201,6 +209,13 @@ if ($extLogs.Count -gt 0) {
     $newestLog = $extLogs | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     $lines = @(Select-String -Path $newestLog.FullName -Pattern 'Spawning codex app-server|codex home|CODEX_HOME' -ErrorAction SilentlyContinue | Select-Object -Last 5)
     Check 'extension host logged the spawn' ($lines.Count -gt 0) ("{0}: {1}" -f $newestLog.FullName, (($lines | ForEach-Object { $_.Line }) -join ' | '))
+    # A rejected config is not fatal: app-server logs this and continues on native
+    # defaults (app-server/src/lib.rs:587-606), which would silently void the run.
+    # `[features].multi_agent` deprecation noise is deliberately NOT matched here.
+    $badCfg = @(Select-String -Path $newestLog.FullName -ErrorAction SilentlyContinue -Pattern `
+        'Invalid configuration; using defaults|expected struct AgentRoleToml|must be 1 when agents\.subagent_execution_mode|must be at least 2 when|cannot be enabled with agents\.subagent_execution_mode')
+    Check 'no config rejection in the extension host log' ($badCfg.Count -eq 0) `
+        $(if ($badCfg.Count -eq 0) { "clean in {0}; the only expected ERROR line is the [features].multi_agent deprecation notice" -f $newestLog.Name } else { (($badCfg | ForEach-Object { $_.Line }) | Select-Object -First 3) -join ' | ' })
 } else {
     Info 'extension host log' "no Codex.log under $logRoot (launch.ps1 sets --user-data-dir to that directory)"
 }

@@ -135,9 +135,26 @@ $env:CODEX_HOME = $probe
 Remove-Item Env:\CODEX_HOME
 ```
 
-**[UNVERIFIED: I never ran this against a binary rebuilt from the feature
-commits, so "no config error line" is the expected result, not an observed
-one.]** The base config field itself is **[verified]** in source:
+**[observed 2026-12-19, so the caveat above is closed]** — run against
+`codex-rs\target\debug\codex.exe` rebuilt at 00:53:31 from `HEAD 443e807d53`, using
+the staged package and the extension's own argv
+(`-c features.code_mode_host=true -c features.windows_sandbox_service=true app-server
+--analytics-default-enabled`, `CODEX_HOME` = the kit's disposable home): the only
+stderr output was
+
+```
+ERROR codex_app_server: `[features].multi_agent` is deprecated. It still controls
+the V1 fallback. `[agents].enabled = false` disables subagent tools even when the
+model selects a subagent version, unless `[features].multi_agent_v2` is enabled.
+```
+
+— no `Invalid configuration` line and no `expected struct AgentRoleToml` line, so
+the key parsed. That deprecation ERROR is the kit's `multi_agent = true` line being
+acknowledged; it is not a config failure, and `verify_backend.ps1` deliberately
+does not treat it as one. `tools\serial_local_dev\panel_start.ps1` now runs this
+check for you on every start and FAILs if the line ever appears.
+
+The base config field itself is **[verified]** in source:
 `Config` field `Config::subagent_execution_mode`
 (`codex-rs/config/src/config_toml.rs:831`, enum `:848`), resolved to
 `Config` (`codex-rs/core/src/config/mod.rs:1048`, `:4553-4565`), and the
@@ -428,11 +445,35 @@ with the key** and the config fails. Rename the role.
 
 ### 5.5 One caveat on all three messages above
 
-The strings in §5.1–§5.3 are quoted from the tree and asserted by unit tests.
-**[UNVERIFIED: I never saw them emitted by a running binary** — the only binary
-on this machine predates them (§2), so the only config error I actually observed
-is the "expected struct AgentRoleToml" one. Until you run a rebuilt binary, treat
-§5.1–§5.3 as source-true and runtime-unconfirmed.]**
+**[observed 2026-12-19, from the rebuilt binary described in §2]** §5.1 and §5.2
+are now runtime-confirmed, in both shapes. Fatal form (add `--strict-config`, which
+the extension never passes):
+
+```
+Error: agents.max_concurrent_threads_per_session must be 1 when
+agents.subagent_execution_mode is "serial_local": serial local mode keeps one
+subagent worker running at a time, and
+agents.max_concurrent_threads_per_session does not cap the queue of pending
+subagent requests
+```
+
+Non-fatal form, i.e. what the extension produces, one line on stderr, then the
+session continues on native defaults:
+
+```
+2026-12-19T06:01:29Z ERROR codex_app_server: Invalid configuration; using
+defaults. agents.max_concurrent_threads_per_session must be 1 when
+agents.subagent_execution_mode is "serial_local": serial local mode keeps one
+subagent worker running at a time, and
+agents.max_concurrent_threads_per_session does not cap the queue of pending
+subagent requests
+```
+
+The §5.2 message came out character-for-character as quoted above. **[UNVERIFIED:
+§5.3, the Guardian sampler rejection, has still never been emitted by a running
+binary** — it needs `features.guardianv2 = true`, which defaults off and which
+nothing in this kit turns on.]** So §5.1–§5.2 are source-true *and*
+runtime-confirmed; §5.3 is source-true only.
 
 ---
 
@@ -510,6 +551,14 @@ Then in the panel send the message that spawns several agents, and check:
 .\verify_backend.ps1 -RequirePanel -Probe
 ```
 
+Order matters: `-Probe` is itself one `POST /v1/responses`, and the mock scripts
+the spawn batch on the *N-th* `/v1/responses` (`--tools-on-request`, default 1).
+Probe before the panel turn and the parent turn gets plain text with no spawns.
+Probe after, or start the mock with `--tools-on-request 2`
+(`panel_start.ps1 -ToolsOnRequest 2`). A `GET /health` row also gets a log `id` but
+never a `stream_end`, so any hand-computed peak must filter to `method=="POST"` —
+`verify_backend.ps1` does.
+
 The row you care about:
 
 ```
@@ -577,6 +626,17 @@ human can read.
 None of these have been observed by anyone in this repo's logs. They are the
 exit criteria for gate G14. Check them in the disposable window, one at a time,
 and record each as seen / not seen.
+
+The procedure for doing that — commands, what to type, expected values, how to
+read the concurrency number, teardown — is
+`docs/SERIAL_SUBAGENT_PANEL_RUN.md`, and `tools\serial_local_dev\panel_start.ps1`
+is the one-command start (mock + disposable window) after it has refused to launch
+if the binary predates the feature or the config would be rejected. As of
+2026-12-19 the *binary and config* preconditions for items 1-5 are met and
+pre-verified in the terminal (rebuilt `codex.exe`, the `[agents]` key parses with
+no config-error line, both §5.1/§5.2 rejections observed, `verify_backend.ps1
+-Probe` clean with peak 1 from a single probe request). What is *not* done is any
+of the list below: no VS Code window has been opened against this fork.
 
 1. Did `chatgpt.cliExecutable` in `<user-data-dir>\settings.json` actually take
    effect — does the panel's app-server process image path point at

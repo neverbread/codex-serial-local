@@ -41,6 +41,24 @@ stream_idle_timeout_ms = 120000
 [model_providers.serial.http_headers]
 x-serial-dev-marker = "__MARKER__"
 
+# THE KEY THIS WHOLE RUN IS ABOUT. stage_package.ps1 renders __MODE__ to
+# `serial_local` (default) or `native` (-Mode native, for the control run) and
+# records it in state.json, so the mode you tested is a recorded fact, not a guess.
+#
+# The pair below is the validated-safe spelling: `agents.max_concurrent_threads_per_session
+# = 1` is accepted under serial_local and resolves to exactly one worker on both
+# multi-agent runtimes (it is root-inclusive, so 1 -> 1+1 -> -1 for the root = 1).
+# Do NOT add `features.multi_agent_v2.max_concurrent_threads_per_session = 1` -
+# under serial_local that is a hard config rejection, and under native it silently
+# leaves 0 worker slots. Any `agents.max_concurrent_threads_per_session` above 1 is
+# rejected too. Validators: codex-rs/core/src/config/mod.rs:3542-3620; a rejected
+# config is NOT fatal - app-server logs `Invalid configuration; using defaults.`
+# and runs native defaults (app-server/src/lib.rs:587-606), which would make the
+# whole run prove nothing.
+[agents]
+subagent_execution_mode = "__MODE__"
+max_concurrent_threads_per_session = 1
+
 [features]
 # V1 multi-agent surface. Default-enabled today (features/src/lib.rs:1997-2003,
 # key "multi_agent", Stage::Deprecated, default_enabled true) but pinned here so
