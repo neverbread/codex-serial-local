@@ -86,9 +86,11 @@ pub enum JoinOutcome {
     /// No agent with this ID is known to this tree.
     NotFound { thread_id: ThreadId },
     /// The child was known but its runtime disappeared, or its turn was still running past
-    /// `TURN_UNWIND_BOUND`, with no terminal status observed. The child is left alive in the
-    /// second case. This is never a success: callers must stop the batch and report the affected
-    /// ID rather than record a result.
+    /// `TURN_UNWIND_BOUND`, with no terminal status observed. The join itself leaves the child
+    /// running in the second case. This is never a success and never carries a child result:
+    /// callers must stop the batch and report the affected ID and uncertainty rather than invent
+    /// an answer, while the serial drain records an `uncertain` failure output for the call and
+    /// releases the worker afterwards.
     Uncertain {
         thread_id: ThreadId,
         last_status: Option<AgentStatus>,

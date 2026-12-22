@@ -126,6 +126,25 @@ fn serial_local_service_key_folds_aliases_and_drops_secrets() {
     );
 }
 
+#[test]
+fn serial_local_service_key_drops_secrets_from_unparseable_endpoints() {
+    let malformed = "http://user:hunter2@127.0.0.1:not-a-port/v1/?api_key=sk-secret#frag";
+    assert!(
+        url::Url::parse(malformed).is_err(),
+        "the fixture must take the parse-failure fallback"
+    );
+    let key = service_key(malformed);
+    assert_eq!(key, "http://127.0.0.1:not-a-port/v1");
+    for leak in ["hunter2", "sk-secret", "user@", "api_key", "#", "?"] {
+        assert!(!key.contains(leak), "key {key} leaks {leak}");
+    }
+    assert_ne!(
+        service_key("http://user:hunter2@127.0.0.1:not-a-port"),
+        service_key("http://user:hunter2@127.0.0.1:not-a-port/api"),
+        "distinct unparseable endpoints must keep distinct keys"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serial_local_gate_queues_waiters_in_arrival_order() {
     let gate = gate("fifo");

@@ -1,5 +1,6 @@
 use super::handlers;
 use super::input_queue::PendingInputInFlight;
+use super::serial_batch::settle_interrupted_serial_batch;
 use super::session::Session;
 use crate::state::RunningTask;
 use crate::state::TaskKind;
@@ -112,6 +113,9 @@ pub(super) async fn suspend_turn_and_shutdown(
             let _ = task_handle.await;
         }
     }
+    // The task is gone, so no drain can settle its serial-local batch anymore. Answer any
+    // recorded calls and release the capacity they held before this suspension flushes history.
+    settle_interrupted_serial_batch(session, &task.turn_context).await;
     // Save any initial input the task had not claimed so a new worker can recover the turn.
     let recorded = session
         .record_pending_initial_input(

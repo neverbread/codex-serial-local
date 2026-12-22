@@ -375,8 +375,14 @@ impl Session {
         model_info: &ModelInfo,
         items: Vec<ResponseItemEnvelope>,
     ) -> u64 {
-        self.record_history_items(turn_context, model_info, items, HistorySource::Internal)
-            .await
+        self.record_history_items(
+            turn_context,
+            model_info,
+            items,
+            HistorySource::Internal,
+            /*serial_batch*/ None,
+        )
+        .await
     }
 
     pub(super) async fn record_step_items(
@@ -390,6 +396,7 @@ impl Session {
             &step.settings.model_info,
             items,
             HistorySource::Tool(tool_cancellation),
+            step.serial_batch.as_deref(),
         )
         .await
     }
@@ -406,10 +413,17 @@ impl Session {
         model: &ModelInfo,
         items: Vec<ResponseItemEnvelope>,
         source: HistorySource<'_>,
+        serial_batch: Option<&crate::session::serial_batch::SerialBatch>,
     ) -> u64 {
         let (items, images) = self.prepare_history_media(turn, model, items, source).await;
-        self.record_prepared_conversation_items(turn, model, items, images)
-            .await
+        self.record_prepared_conversation_items_with_serial_batch(
+            turn,
+            model,
+            items,
+            images,
+            serial_batch,
+        )
+        .await
     }
 
     pub(crate) async fn record_input_item(
@@ -438,6 +452,7 @@ impl Session {
             images,
             sealed_chunk.then_some(DurableRecord::RealtimeChunk),
             Some(origin),
+            /*serial_batch*/ None,
         )
         .await
     }

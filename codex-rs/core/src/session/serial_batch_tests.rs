@@ -1,7 +1,17 @@
 use super::*;
+use crate::StartThreadOptions;
+use crate::ThreadManager;
+use crate::session::step_context::StepContext;
+use crate::session::tests::make_session_and_context;
 use crate::tools::context::ToolPayload;
+use codex_login::CodexAuth;
+use codex_model_provider_info::built_in_model_providers;
+use codex_protocol::AgentPath;
 use codex_protocol::ToolName;
 use codex_protocol::error::CodexErr;
+use codex_protocol::protocol::Event;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::WarningEvent;
 use codex_tool_call_id::ToolCallId;
 
 fn call(name: &str, namespace: Option<&str>, call_id: &str) -> ToolCall {
@@ -36,6 +46,13 @@ fn entry(call: ToolCall, ordinal: usize, mail_blocked: bool) -> DeferredToolCall
 
 fn batch() -> SerialBatch {
     batch_on(ThreadId::new())
+}
+
+fn thread_manager() -> ThreadManager {
+    ThreadManager::with_models_provider_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        built_in_model_providers(/* openai_base_url */ None)["openai"].clone(),
+    )
 }
 
 /// A batch owned by a known thread, for the tests that look a batch up by the session it belongs
@@ -275,7 +292,12 @@ fn serial_local_teardown_answers_every_recorded_call_exactly_once() {
 
     let outputs = owed
         .iter()
-        .map(|call| settled_output(call, /*file_backed_tool_audio*/ false))
+        .map(|call| {
+            settled_output(
+                call, /*file_backed_tool_audio*/ false, /*identity*/ None,
+                /*hide_agent_metadata*/ false,
+            )
+        })
         .collect::<Vec<_>>();
     let ids = outputs
         .iter()
@@ -312,6 +334,195 @@ fn serial_local_teardown_answers_every_recorded_call_exactly_once() {
         batch.unsettled(),
         0,
         "and taking the ledger settles it: the same call cannot be answered twice"
+    );
+}
+
+/// A spawn whose handler registered its child but never returned its result still owes the model
+/// the identity fields to address that child; the teardown rebuilds them from the registration and
+/// keeps hidden V2 metadata hidden.
+#[test]
+fn serial_local_teardown_fallback_keeps_the_spawn_identity() {
+    let child = ThreadId::new();
+    let metadata = crate::agent::types::AgentMetadata {
+        agent_id: Some(child),
+        agent_path: Some(AgentPath::try_from("/root/explorer").expect("valid agent path")),
+        agent_nickname: Some("explorer".to_string()),
+        agent_role: Some("explorer".to_string()),
+    };
+    let fallback = |kind: DeferredKind,
+                    metadata: Option<&crate::agent::types::AgentMetadata>,
+                    hide| {
+        let call = UnsettledCall {
+            ordinal: 0,
+            call_id: "call-a".to_string(),
+            kind,
+            child: Some(child),
+            output: None,
+            call: None,
+        };
+        let envelope = settled_output(&call, /*file_backed_tool_audio*/ false, metadata, hide);
+        let text = envelope_output_text(&envelope).expect("fallback output has text");
+        let parsed = serde_json::from_str::<serde_json::Value>(&text);
+        (text, parsed)
+    };
+
+    let (text, v1) = fallback(
+        DeferredKind::Spawn {
+            version: MultiAgentVersion::V1,
+        },
+        Some(&metadata),
+        /*hide*/ false,
+    );
+    let v1 = v1.unwrap_or_else(|_| panic!("V1 fallback must stay a JSON object: {text}"));
+    assert_eq!(v1["agent_id"], child.to_string());
+    assert_eq!(v1["nickname"], "explorer");
+    assert_eq!(v1["status"], "interrupted");
+
+    // Even without metadata the V1 thread id the handler would have returned is known.
+    let (text, v1_without_metadata) = fallback(
+        DeferredKind::Spawn {
+            version: MultiAgentVersion::V1,
+        },
+        None,
+        /*hide*/ false,
+    );
+    let v1_without_metadata = v1_without_metadata
+        .unwrap_or_else(|_| panic!("V1 fallback must stay a JSON object: {text}"));
+    assert_eq!(v1_without_metadata["agent_id"], child.to_string());
+    assert!(v1_without_metadata["nickname"].is_null());
+    assert_eq!(v1_without_metadata["status"], "interrupted");
+
+    let (text, v2) = fallback(
+        DeferredKind::Spawn {
+            version: MultiAgentVersion::V2,
+        },
+        Some(&metadata),
+        /*hide*/ false,
+    );
+    let v2 = v2.unwrap_or_else(|_| panic!("V2 fallback must stay a JSON object: {text}"));
+    assert_eq!(v2["task_name"], "/root/explorer");
+    assert_eq!(v2["nickname"], "explorer");
+    assert_eq!(v2["status"], "interrupted");
+
+    let (text, hidden) = fallback(
+        DeferredKind::Spawn {
+            version: MultiAgentVersion::V2,
+        },
+        Some(&metadata),
+        /*hide*/ true,
+    );
+    let hidden = hidden.unwrap_or_else(|_| panic!("hidden V2 fallback must stay JSON: {text}"));
+    assert_eq!(hidden["task_name"], "/root/explorer");
+    assert!(
+        hidden.get("nickname").is_none(),
+        "nickname must stay hidden"
+    );
+    assert_eq!(hidden["status"], "interrupted");
+}
+
+/// A teardown releases the children of still-unsettled spawns even when the drain never got as far
+/// as recording them in `pending_releases`, and a child already claimed there is released once.
+#[tokio::test]
+async fn serial_local_teardown_releases_children_of_unsettled_spawns() {
+    for already_pending in [false, true] {
+        let (mut session, turn_context) = make_session_and_context().await;
+        let manager = thread_manager();
+        let root = manager
+            .start_thread(StartThreadOptions::new((*turn_context.config).clone()))
+            .await
+            .expect("root thread should start");
+        session.services.local_agent_runtime =
+            root.thread.session.services.local_agent_runtime.clone();
+        let session = Arc::new(session);
+        let turn_context = Arc::new(turn_context);
+        let batch = Arc::new(SerialBatch::new(
+            ThreadId::new(),
+            None,
+            CancellationToken::new(),
+        ));
+        assert!(batch.push(false, |ordinal, mail_blocked| {
+            let mut deferred = entry(
+                call("spawn_agent", Some("multi_agent_v1"), "call-a"),
+                ordinal,
+                mail_blocked,
+            );
+            deferred.kind = DeferredKind::Spawn {
+                version: MultiAgentVersion::V1,
+            };
+            deferred
+        }));
+        assert_eq!(batch.seal(), 1);
+        let _current = batch.pop_entry().expect("the recorded call");
+        let child = ThreadId::new();
+        assert_eq!(
+            batch.register_child(child).as_deref(),
+            Some("call-a"),
+            "the child belongs to the current spawn call"
+        );
+        if already_pending {
+            batch.note_pending_release(child, "call-a");
+        }
+        session.register_serial_batch(&batch);
+
+        settle_interrupted_serial_batch(&session, &turn_context).await;
+        let stats = batch.counters().snapshot(/*live*/ true);
+        assert_eq!(
+            stats.workers_released, 1,
+            "a pending {already_pending}: the unsettled child must be released exactly once"
+        );
+        assert_eq!(batch.unsettled(), 0);
+        assert_eq!(batch.pending_releases(), 0);
+        let history = session.clone_history().await;
+        let outputs = history
+            .raw_items()
+            .filter(|item| {
+                matches!(
+                    item,
+                    ResponseItem::FunctionCallOutput {
+                        call_id: Some(id),
+                        ..
+                    } if id == "call-a"
+                )
+            })
+            .count();
+        assert_eq!(
+            outputs, 1,
+            "the unsettled call still gets exactly one output"
+        );
+    }
+}
+
+/// A release attempt that finished without freeing the worker must not leave the worker pending for
+/// a whole second `TERMINATE_WINDOW` in the end-of-batch loop; only a freed worker is counted.
+#[test]
+fn serial_local_finished_release_is_not_retried() {
+    let batch = batch();
+    let child = ThreadId::new();
+    batch.note_pending_release(child, "call-a");
+    assert_eq!(batch.pending_releases(), 1);
+    batch.finish_worker_release(child, /*freed*/ false);
+    assert_eq!(
+        batch.pending_releases(),
+        0,
+        "a leaked release has already spent its bounded wait"
+    );
+    assert!(
+        batch.release_attempted(child),
+        "teardown must not start a second wait for this child"
+    );
+    assert_eq!(
+        batch.counters().snapshot(/*live*/ true).workers_released,
+        0,
+        "a leak is not a released worker"
+    );
+
+    batch.note_pending_release(child, "call-a");
+    batch.finish_worker_release(child, /*freed*/ true);
+    assert_eq!(batch.pending_releases(), 0);
+    assert_eq!(
+        batch.counters().snapshot(/*live*/ true).workers_released,
+        1,
+        "a freed worker is counted once"
     );
 }
 
@@ -426,6 +637,28 @@ fn serial_local_worker_output_is_bounded_and_names_the_call() {
         },
     );
     assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+}
+
+/// The bound is in characters, as the constant and the truncation marker say, not UTF-8 bytes:
+/// multi-byte answers keep the full budget instead of being cut into a fraction of it.
+#[test]
+fn serial_local_worker_answer_bound_counts_characters_not_bytes() {
+    let emojis = "😀".repeat(3);
+    let (kept, truncated) = truncate_chars(&emojis, 2);
+    assert!(truncated);
+    assert_eq!(kept, "😀😀", "two characters, not zero bytes' worth");
+    assert_eq!(kept.chars().count(), 2);
+    assert_eq!(kept.len(), 8);
+
+    let (kept, truncated) = truncate_chars("é", 1);
+    assert!(!truncated, "one character is at the limit, not over it");
+    assert_eq!(kept, "é");
+
+    let long = "😀".repeat(MAX_WORKER_ANSWER_CHARS + 1);
+    let (kept, truncated) = truncate_chars(&long, MAX_WORKER_ANSWER_CHARS);
+    assert!(truncated);
+    assert_eq!(kept.chars().count(), MAX_WORKER_ANSWER_CHARS);
+    assert_eq!(kept.len(), MAX_WORKER_ANSWER_CHARS * 4);
 }
 
 /// The joined result is composed onto the spawn handler's own output: the identity fields the model
@@ -746,4 +979,118 @@ fn serial_local_batch_counters_never_carry_call_content() {
             "a trail entry is a label, never a payload: {event:?}"
         );
     }
+}
+
+/// History insertion is synchronous inside `record_step_items`, before the trailing rollout
+/// persistence and observer awaits. A recording future cancelled at one of those awaits has already
+/// answered the call, so the batch must no longer list it as owed and teardown must not record a
+/// second copy of the same output.
+#[tokio::test]
+async fn serial_local_record_settles_before_the_trailing_observer_await() {
+    let (mut session, turn_context) = make_session_and_context().await;
+    let turn_context = Arc::new(turn_context);
+    let batch = Arc::new(SerialBatch::new(
+        ThreadId::new(),
+        None,
+        CancellationToken::new(),
+    ));
+    assert!(batch.push(false, |ordinal, mail_blocked| entry(
+        call("exec_command", None, "call-a"),
+        ordinal,
+        mail_blocked,
+    )));
+    assert_eq!(batch.seal(), 1);
+    let _current = batch.pop_entry().expect("the recorded call");
+    let envelope = text_output("call-a", "recorded", true);
+    batch.note_current_output(&envelope);
+    session.register_serial_batch(&batch);
+
+    let mut step = StepContext::for_test(Arc::clone(&turn_context));
+    Arc::get_mut(&mut step)
+        .expect("a fresh test step context is unshared")
+        .serial_batch = Some(Arc::clone(&batch));
+
+    // A full one-slot channel parks the raw-response observer send after the synchronous history
+    // commit, holding the recording task at a later await.
+    let (parked_tx, parked_rx) = async_channel::bounded(1);
+    parked_tx
+        .try_send(Event {
+            id: "park".to_string(),
+            msg: EventMsg::Warning(WarningEvent {
+                message: "park the channel".to_string(),
+            }),
+        })
+        .expect("the parking event occupies the only slot");
+    session.tx_event = parked_tx;
+    let mut session = Arc::new(session);
+    let recording = tokio::spawn({
+        let session = Arc::clone(&session);
+        let step = Arc::clone(&step);
+        let tool_cancellation = CancellationToken::new();
+        async move {
+            session
+                .record_step_items(&step, vec![envelope], &tool_cancellation)
+                .await;
+        }
+    });
+
+    let mut committed = false;
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+        let history = session.clone_history().await;
+        if history.raw_items().any(|item| {
+            matches!(
+                item,
+                ResponseItem::FunctionCallOutput {
+                    call_id: Some(id),
+                    ..
+                } if id == "call-a"
+            )
+        }) {
+            committed = true;
+            break;
+        }
+    }
+    assert!(committed, "recording should commit the output to history");
+    assert!(
+        !recording.is_finished(),
+        "the observer send should be parked"
+    );
+    recording.abort();
+    let outcome = recording.await;
+    assert!(
+        outcome.is_err(),
+        "the parked recording task should be cancelled"
+    );
+    assert_eq!(
+        batch.unsettled(),
+        0,
+        "history holds the call's output, so the batch must already be settled"
+    );
+
+    // Let teardown's own recording finish immediately instead of parking on the same channel.
+    let (drained_tx, drained_rx) = async_channel::unbounded();
+    Arc::get_mut(&mut session)
+        .expect("the recording task no longer shares the session")
+        .tx_event = drained_tx;
+    drop(parked_rx);
+    settle_interrupted_serial_batch(&session, &turn_context).await;
+    let history = session.clone_history().await;
+    let outputs = history
+        .raw_items()
+        .filter(|item| {
+            matches!(
+                item,
+                ResponseItem::FunctionCallOutput {
+                    call_id: Some(id),
+                    ..
+                } if id == "call-a"
+            )
+        })
+        .count();
+    assert_eq!(
+        outputs, 1,
+        "teardown must not answer an already-recorded call a second time"
+    );
+    drop(drained_rx);
 }

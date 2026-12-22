@@ -163,8 +163,13 @@ async fn handle_spawn_agent(
     let new_agent_path = spawned.task_name;
     let new_thread_id = spawned_agent.thread_id;
     // Serial-local: same publish as the V1 handler, keyed to the entry the drain is dispatching.
-    if let Some(batch) = step_context.serial_batch.as_ref() {
-        batch.register_child(new_thread_id);
+    // Only a child `register_child` actually attributed to a deferred entry may have its
+    // completion mail suppressed; a spawn dispatched by the post-seal fallback owns no entry
+    // (`register_child` returns `None`), so it stays unmarked and ordinary completion mail
+    // delivers its result.
+    if let Some(batch) = step_context.serial_batch.as_ref()
+        && batch.register_child(new_thread_id).is_some()
+    {
         // The drain delivers this worker's result to the model as the call's own output, so the
         // native completion mail would duplicate it - and would abort the rest of the batch that
         // is waiting behind this worker. Marked here, before the child's first turn can end.

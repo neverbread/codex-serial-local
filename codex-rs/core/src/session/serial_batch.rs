@@ -21,7 +21,9 @@
 //!   one in the same step), so a drain that is destroyed part-way through - force-aborted, panicked,
 //!   cancelled - cannot take the remaining calls down with it. `note_current_output` keeps the
 //!   bounded output the handler produced until the record actually lands, and `settle_current` is the
-//!   only thing that closes a call, running *after* `record_step_items` returns.
+//!   only thing that closes a call: the history commit calls it synchronously as the output is
+//!   inserted, before the recording future's later rollout and observer awaits can be cancelled, and
+//!   the drain repeats it after `record_step_items` returns as a no-op.
 //! - Every settled entry leaves exactly one bounded output under the original call ID. A skipped
 //!   entry reuses the native `aborted_before_dispatch` output through the same closure, so the
 //!   protocol shape is identical to an ordinary session's.
@@ -50,6 +52,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::control::JoinOutcome;
 use crate::agent::control::TERMINATE_WINDOW;
+use crate::agent::types::AgentMetadata;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::stream_events_utils::InFlightFuture;
@@ -200,9 +203,12 @@ struct BatchState {
     /// just created without the call ID being threaded through every collaboration handler.
     current: Option<CurrentEntry>,
     /// Workers this batch launched and has not freed, with the call each belongs to. Registered
-    /// before the release is awaited and retired only once it is known to have finished, so a wait
-    /// a teardown cut short stays on the list instead of becoming an invisible leaked slot.
+    /// before the release is awaited and retired only once the wait returns, so a wait a teardown
+    /// cut short stays on the list instead of becoming an invisible leaked slot.
     pending_releases: Vec<(ThreadId, String)>,
+    /// Workers whose release wait already returned, freed or leaked. Teardown must not start a
+    /// second bounded wait for a child that appears both here and in the unsettled ledger.
+    release_attempts: Vec<ThreadId>,
     next_ordinal: usize,
     sealed: bool,
 }
@@ -489,7 +495,9 @@ impl SerialBatch {
     }
 
     /// History has exactly one output for the call the drain was dispatching: the batch may forget
-    /// it. Call this only after the record landed.
+    /// it. The history commit calls this synchronously as the output lands, and the drain repeats
+    /// it after `record_step_items` returns, so an abort in the trailing persistence or observer
+    /// awaits cannot leave the already-recorded call in the teardown ledger.
     pub(crate) fn settle_current(&self) {
         self.state
             .lock()
@@ -515,6 +523,28 @@ impl SerialBatch {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.pending_releases.retain(|held| held.0 != child);
+        if !state.release_attempts.contains(&child) {
+            state.release_attempts.push(child);
+        }
+    }
+
+    /// A release attempt returned, successfully or not. Once the bounded wait is over nothing
+    /// should retry it behind the model's back, so the worker leaves `pending_releases` either
+    /// way; only a freed worker is counted as released.
+    pub(crate) fn finish_worker_release(&self, child: ThreadId, freed: bool) {
+        self.retire_pending_release(child);
+        if freed {
+            self.counters.note_worker_released();
+        }
+    }
+
+    /// Whether this batch already spent a bounded release wait on `child`.
+    pub(crate) fn release_attempted(&self, child: ThreadId) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release_attempts
+            .contains(&child)
     }
 
     /// Workers whose capacity this batch still owes, taken so the taker can release them once.
@@ -686,14 +716,55 @@ fn text_output(call_id: &str, text: &str, success: bool) -> ResponseItemEnvelope
     ResponseItemEnvelope::new(item)
 }
 
+/// The spawn handler's own identity fields, rebuilt from the child's registration and the spawn
+/// runtime version, for a worker whose handler had not yet returned its result when the drain died.
+/// Without these the model could see that the spawn was interrupted but not address the child it
+/// created.
+fn spawn_identity_body(
+    version: MultiAgentVersion,
+    child: ThreadId,
+    metadata: Option<&AgentMetadata>,
+    hide_agent_metadata: bool,
+) -> Option<String> {
+    match version {
+        MultiAgentVersion::V1 => Some(
+            serde_json::json!({
+                "agent_id": child.to_string(),
+                "nickname": metadata.and_then(|metadata| metadata.agent_nickname.clone()),
+            })
+            .to_string(),
+        ),
+        MultiAgentVersion::V2 | MultiAgentVersion::V3 => metadata.and_then(|metadata| {
+            metadata.agent_path.as_ref().map(|path| {
+                if hide_agent_metadata {
+                    serde_json::json!({ "task_name": path.to_string() })
+                } else {
+                    serde_json::json!({
+                        "task_name": path.to_string(),
+                        "nickname": metadata.agent_nickname.clone(),
+                    })
+                }
+                .to_string()
+            })
+        }),
+        MultiAgentVersion::Disabled => None,
+    }
+}
+
 /// The one bounded output a torn-down batch owes one recorded call.
 ///
 /// The rule is "the best result that actually exists, in the shape history would have carried":
 /// what the drain had already produced, joined if the join had not run yet; for a worker that was
-/// launched but never answered, the drain's own interrupted wording; and for a call that never
-/// reached dispatch, the native `aborted_before_dispatch` stub, which is exactly what the drain
-/// would have recorded for it. Nothing here invents a result.
-fn settled_output(call: &UnsettledCall, file_backed_tool_audio: bool) -> ResponseItemEnvelope {
+/// launched but never answered, the drain's own interrupted wording composed onto the identity the
+/// handler would have returned; and for a call that never reached dispatch, the native
+/// `aborted_before_dispatch` stub, which is exactly what the drain would have recorded for it.
+/// Nothing here invents a result.
+fn settled_output(
+    call: &UnsettledCall,
+    file_backed_tool_audio: bool,
+    identity: Option<&AgentMetadata>,
+    hide_agent_metadata: bool,
+) -> ResponseItemEnvelope {
     if let Some(envelope) = call.output.as_ref() {
         let joined = match (call.kind, call.child, envelope_output_text(envelope)) {
             (DeferredKind::Spawn { .. }, Some(child), Some(text)) if !output_is_joined(&text) => {
@@ -711,12 +782,13 @@ fn settled_output(call: &UnsettledCall, file_backed_tool_audio: bool) -> Respons
             None => envelope.clone(),
         };
     }
-    if let DeferredKind::Spawn { .. } = call.kind {
+    if let DeferredKind::Spawn { version } = call.kind {
         if let Some(child) = call.child {
+            let body = spawn_identity_body(version, child, identity, hide_agent_metadata);
             let (text, success) = worker_result_output(
                 &call.call_id,
                 &JoinOutcome::Interrupted { thread_id: child },
-                None,
+                body.as_deref(),
             );
             return text_output(&call.call_id, &text, success);
         }
@@ -745,8 +817,10 @@ fn settled_output(call: &UnsettledCall, file_backed_tool_audio: bool) -> Respons
 /// from is legal.
 ///
 /// Order matters and is the drain's own: close the cheap history first, then release capacity, so a
-/// slow worker teardown can never be the reason a call goes unanswered. A release that cannot finish
-/// inside `TERMINATE_WINDOW` is reported, not retried behind the model's back.
+/// slow worker teardown can never be the reason a call goes unanswered. Every child a still-unsettled
+/// spawn launched is released too, even when the drain died before it could enter `pending_releases`
+/// or reach the release step. A release that cannot finish inside `TERMINATE_WINDOW` is reported, not
+/// retried behind the model's back.
 ///
 /// A no-op for an ordinary session: it never created a batch, so the ledger is empty.
 pub(crate) async fn settle_interrupted_serial_batch(
@@ -762,10 +836,20 @@ pub(crate) async fn settle_interrupted_serial_batch(
         .config
         .features
         .enabled(codex_features::Feature::FileBackedToolAudio);
+    let hide_agent_metadata = turn_context.config.multi_agent_v2.hide_spawn_agent_metadata;
     let control = sess.services.local_agent_runtime.control(sess.session_id());
     for batch in batches {
         let calls = batch.take_unsettled();
-        let releases = batch.take_pending_releases();
+        let mut releases = batch.take_pending_releases();
+        for call in &calls {
+            if matches!(call.kind, DeferredKind::Spawn { .. })
+                && let Some(child) = call.child
+                && !releases.iter().any(|(held, _)| *held == child)
+                && !batch.release_attempted(child)
+            {
+                releases.push((child, call.call_id.clone()));
+            }
+        }
         if calls.is_empty() && releases.is_empty() {
             continue;
         }
@@ -778,7 +862,15 @@ pub(crate) async fn settle_interrupted_serial_batch(
                 worker = call.child.map(|child| child.to_string()).unwrap_or_default(),
                 "serial batch: turn ended with a recorded call still unsettled; closing it here"
             );
-            let envelope = settled_output(call, file_backed_tool_audio);
+            let identity = call
+                .child
+                .and_then(|child| control.get_agent_metadata(child));
+            let envelope = settled_output(
+                call,
+                file_backed_tool_audio,
+                identity.as_ref(),
+                hide_agent_metadata,
+            );
             sess.record_annotated_conversation_items(
                 turn_context,
                 model_info.as_ref(),
@@ -1303,14 +1395,10 @@ pub(crate) fn worker_result_output(
 }
 
 fn truncate_chars(text: &str, limit: usize) -> (&str, bool) {
-    if text.len() <= limit {
-        return (text, false);
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => (&text[..end], true),
+        None => (text, false),
     }
-    let mut end = limit.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&text[..end], true)
 }
 
 #[cfg(test)]

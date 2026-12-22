@@ -547,6 +547,14 @@ impl LocalAgentControl {
             {
                 return;
             }
+            // Serial-local: the foreground drain delivers this worker's result exactly once, as the
+            // bounded output recorded under the spawn call. A notification fragment would be a
+            // second copy of the same result in the parent's context, and while the parent is
+            // draining it would also make the parent's mailbox look non-empty. The guard sits
+            // before both delivery branches, so neither can duplicate a marked serial worker.
+            if control.runtime.is_serial_worker(child_thread_id) {
+                return;
+            }
 
             let Ok(state) = control.runtime.upgrade() else {
                 return;

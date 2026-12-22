@@ -1,5 +1,8 @@
 use super::*;
 use crate::config::Constrained;
+use crate::session::serial_batch::DeferredKind;
+use crate::session::serial_batch::DeferredToolCall;
+use crate::session::serial_batch::SerialBatch;
 use crate::session::step_settings::StepSettingsUpdate;
 use crate::session::tests::make_session_and_context;
 use crate::session::tests::make_session_and_context_with_rx;
@@ -8,8 +11,12 @@ use crate::session::turn_context::TurnContext;
 use crate::state::TaskKind;
 use crate::tasks::SessionTask;
 use crate::tasks::SessionTaskResult;
+use crate::tools::context::ToolPayload;
+use crate::tools::router::ToolCall;
 use codex_features::Feature;
 use codex_protocol::AgentPath;
+use codex_protocol::ThreadId;
+use codex_protocol::ToolName;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
@@ -26,6 +33,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnAbortReason;
+use codex_tool_call_id::ToolCallId;
 use codex_user_input::ResolvedUserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use core_test_support::test_codex::local_selections;
@@ -924,6 +932,88 @@ async fn suspension_prevents_a_wake_while_joining_the_worker() {
     }
     assert_leaves_worker_mail_queued(&session).await;
     suspension.await.expect("finish suspension");
+}
+
+/// A stopped task cannot run its serial-local drain any further, so suspension has to close the
+/// batch its task left behind before the root history is flushed and handed off.
+#[tokio::test]
+async fn suspension_settles_a_serial_batch_left_by_the_stopped_task() {
+    let (mut session, turn, _events) = make_session_and_context_with_rx().await;
+    let setup = Arc::get_mut(&mut session).expect("unique session");
+    crate::session::tests::attach_thread_persistence(setup).await;
+    let batch = Arc::new(SerialBatch::new(
+        ThreadId::new(),
+        None,
+        CancellationToken::new(),
+    ));
+    assert!(batch.push(false, |ordinal, mail_blocked| DeferredToolCall {
+        ordinal,
+        kind: DeferredKind::Ordinary,
+        cancel: CancellationToken::new(),
+        invoke: Box::new(|_allowed| {
+            Box::pin(std::future::ready(Err(
+                codex_protocol::error::CodexErr::Fatal(
+                    "a suspended task never drains this entry".to_string(),
+                ),
+            )))
+        }),
+        child_slot: Arc::new(std::sync::Mutex::new(None)),
+        call: ToolCall {
+            tool_name: ToolName::plain("exec_command"),
+            call_id: ToolCallId::from("call-a"),
+            payload: ToolPayload::Function {
+                arguments: "{}".to_string(),
+            },
+            encrypted_function_args: None,
+            native_call: None,
+        },
+        mail_blocked,
+    }));
+    assert_eq!(batch.seal(), 1);
+    session.register_serial_batch(&batch);
+    session
+        .spawn_task(
+            turn,
+            Vec::new(),
+            NeverEndingTask {
+                kind: TaskKind::Regular,
+                listen_to_cancellation_token: true,
+            },
+        )
+        .await;
+
+    let suspension = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::session::turn_suspension::suspend_turn_and_shutdown(&session, "suspend".into()),
+    )
+    .await
+    .expect("suspension must stop the task and finish");
+    assert!(matches!(
+        suspension,
+        Ok(codex_protocol::turn_input::SuspendTurnOutcome::Suspended { .. })
+    ));
+    assert_eq!(
+        batch.unsettled(),
+        0,
+        "suspension must close the batch the stopped task left unsettled"
+    );
+    let history = session.clone_history().await;
+    let outputs = history
+        .raw_items()
+        .filter(|item| {
+            matches!(
+                item,
+                ResponseItem::FunctionCallOutput {
+                    call_id: Some(id),
+                    ..
+                } if id == "call-a"
+            )
+        })
+        .count();
+    assert_eq!(
+        outputs, 1,
+        "the recorded call must have exactly one bounded output after suspension"
+    );
 }
 
 #[tokio::test]

@@ -182,9 +182,14 @@ async fn handle_spawn_agent(
     // Serial-local: hand the child back to the deferred entry that launched it so the foreground
     // drain can join this task. The batch lock is taken and released here; nothing is held across
     // an await, and the join never happens inside this handler.
+    //
+    // Suppress the child's completion mail only when `register_child` actually attributed it to a
+    // deferred entry. A spawn dispatched by the post-seal fallback owns no entry, so registration
+    // returns `None` and the child stays unmarked: nothing will join or release it, and ordinary
+    // completion mail is what delivers its result.
     if let (Some(batch), Some(new_thread_id)) = (step_context.serial_batch.as_ref(), new_thread_id)
+        && batch.register_child(new_thread_id).is_some()
     {
-        batch.register_child(new_thread_id);
         // The drain owns this worker's result. Registered here, while the child exists but can
         // still finish before the join does, so its completion mail is suppressed for good.
         session

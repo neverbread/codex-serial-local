@@ -878,13 +878,53 @@ max_concurrent_threads_per_session = 3
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     let message = err.to_string();
     assert!(
-        message.contains("features.multi_agent_v2.max_concurrent_threads_per_session"),
-        "error should name the offending key: {message}"
+        message.contains("features.multi_agent_v2.max_concurrent_threads_per_session = 3"),
+        "error should name the offending key and value: {message}"
     );
     assert!(
-        message.contains("must be 1"),
-        "error should say what to change: {message}"
+        message.contains("cannot be used"),
+        "error should reject the explicit V2 setting: {message}"
     );
+    assert!(
+        message.contains("root-inclusive"),
+        "error should explain why the V2 value is not the worker count: {message}"
+    );
+    assert!(
+        message.contains("agents.max_concurrent_threads_per_session = 1"),
+        "error should give the supported spelling: {message}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn serial_local_mode_rejects_every_explicit_multi_agent_v2_thread_limit()
+-> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    for value in [0, 1, 2, 3] {
+        let err = load_base_toml(
+            codex_home.abs(),
+            &format!(
+                r#"[agents]
+subagent_execution_mode = "serial_local"
+
+[features.multi_agent_v2]
+enabled = true
+max_concurrent_threads_per_session = {value}
+"#
+            ),
+        )
+        .await
+        .expect_err("every explicit V2 limit should be rejected with the same explanation");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "features.multi_agent_v2.max_concurrent_threads_per_session = {value} cannot be used when agents.subagent_execution_mode is \"serial_local\": this key is root-inclusive, so the root turn consumes one slot, and serial local mode keeps exactly one subagent worker running at a time. Remove this setting and use agents.max_concurrent_threads_per_session = 1 instead; that key is resolved root-inclusive too, so 1 means one worker."
+            )
+        );
+    }
 
     Ok(())
 }

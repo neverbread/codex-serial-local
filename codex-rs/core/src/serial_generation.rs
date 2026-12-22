@@ -491,10 +491,35 @@ pub(crate) fn service_key(base_url: &str) -> String {
                 url.as_str().trim_end_matches('/').to_string()
             }
         }
-        // An endpoint the provider built that `Url` rejects still needs one stable key.
-        Err(_) => trimmed.trim_end_matches('/').to_string(),
+        // An endpoint the provider built that `Url` rejects still needs one stable key, and the
+        // key is safe to log on this path too: no credentials, query or fragment survives it.
+        Err(_) => strip_unparsed_endpoint_secrets(trimmed),
     };
     parsed.to_ascii_lowercase()
+}
+
+/// Drops credentials, query and fragment from a URL `Url` refuses to parse, preserving the scheme,
+/// host, invalid port marker and path so distinct endpoints remain distinct.
+fn strip_unparsed_endpoint_secrets(endpoint: &str) -> String {
+    let endpoint = endpoint.split('#').next().unwrap_or_default();
+    let endpoint = endpoint.split('?').next().unwrap_or_default();
+    let endpoint = endpoint.trim_end_matches('/');
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        let split = endpoint.find('/').unwrap_or(endpoint.len());
+        let authority = &endpoint[..split];
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        return format!("{host}{}", &endpoint[split..]);
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(split) => (&rest[..split], &rest[split..]),
+        None => (rest, ""),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host}{path}")
 }
 
 /// One process-wide registry, shared by admission and by diagnostics: a gate that vanished

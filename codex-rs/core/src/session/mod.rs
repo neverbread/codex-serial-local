@@ -4509,6 +4509,24 @@ impl Session {
         items: Vec<ResponseItemEnvelope>,
         image_preparations: Vec<ImagePreparationMetadata>,
     ) -> u64 {
+        self.record_prepared_conversation_items_with_serial_batch(
+            turn_context,
+            model_info,
+            items,
+            image_preparations,
+            /*serial_batch*/ None,
+        )
+        .await
+    }
+
+    async fn record_prepared_conversation_items_with_serial_batch(
+        &self,
+        turn_context: &TurnContext,
+        model_info: &ModelInfo,
+        items: Vec<ResponseItemEnvelope>,
+        image_preparations: Vec<ImagePreparationMetadata>,
+        serial_batch: Option<&crate::session::serial_batch::SerialBatch>,
+    ) -> u64 {
         // Ordinary history persistence retains its existing best-effort behavior.
         self.record_prepared_items(
             turn_context,
@@ -4517,6 +4535,7 @@ impl Session {
             image_preparations,
             /*durable*/ None,
             /*origin*/ None,
+            serial_batch,
         )
         .await
         .unwrap_or_default()
@@ -4534,6 +4553,7 @@ impl Session {
         image_preparations: Vec<ImagePreparationMetadata>,
         durable: Option<DurableRecord<'_>>,
         origin: Option<InputOrigin>,
+        serial_batch: Option<&crate::session::serial_batch::SerialBatch>,
     ) -> std::io::Result<u64> {
         // Save the originating history budget for replay.
         // Preserve any existing tool-specific override.
@@ -4660,6 +4680,13 @@ impl Session {
                 let ((), token) = self.record_review_evidence(&mut state.history, |history| {
                     history.record_annotated_items(&mut items, policy);
                 });
+                // Serial-local: history holds this call's one output now, so its batch may forget
+                // the call before the trailing rollout and observer awaits. A drain cancelled in
+                // one of those awaits must not leave the call in the teardown ledger, which would
+                // record a second copy of the same output.
+                if let Some(batch) = serial_batch {
+                    batch.settle_current();
+                }
                 // Injected mail bypasses native delivery, so it has no source response ID.
                 let hosted = turn_context.config.multi_agent_v2.disable_native_tools;
                 if (hosted || turn_context.multi_agent_version.uses_v2_runtime())
@@ -6876,6 +6903,7 @@ impl Session {
                 realtime.as_ref().map(DurableRecord::RealtimeHandoff),
                 (!input.is_empty())
                     .then_some(InputOrigin::Accepted(metadata.native_realtime_origin)),
+                /*serial_batch*/ None,
             )
             .await
         }

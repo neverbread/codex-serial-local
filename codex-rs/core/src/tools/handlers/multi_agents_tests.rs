@@ -478,6 +478,68 @@ async fn spawn_agent_uses_explorer_role_and_preserves_approval_policy() {
     assert_eq!(snapshot.model_provider_id, "ollama");
 }
 
+/// A spawn dispatched by the post-seal fallback owns no deferred batch entry: `register_child`
+/// returns `None`, so the handler must not mark the child as a serial worker. Marking it would
+/// suppress its completion mail forever while nothing joins or releases it, losing the result
+/// and holding a slot.
+#[tokio::test]
+async fn spawn_agent_post_seal_fallback_does_not_mark_serial_worker() {
+    #[derive(Debug, Deserialize)]
+    struct SpawnAgentResult {
+        agent_id: String,
+    }
+
+    let (mut session, mut turn) = make_session_and_context().await;
+    let manager = thread_manager();
+    set_agent_control(&mut session, manager.agent_control());
+    let mut config = (*turn.config).clone();
+    let provider_info = built_in_model_providers(/* openai_base_url */ None)["ollama"].clone();
+    config.model_provider_id = "ollama".to_string();
+    config.model_provider = provider_info.clone();
+    turn.provider = create_model_provider(provider_info, turn.auth_manager.clone());
+    turn.config = Arc::new(config);
+
+    let session = Arc::new(session);
+    let batch = Arc::new(crate::session::serial_batch::SerialBatch::new(
+        ThreadId::new(),
+        None,
+        CancellationToken::new(),
+    ));
+    assert_eq!(batch.seal(), 0, "an empty batch seals closed");
+    let mut invocation = invocation(
+        Arc::clone(&session),
+        Arc::new(turn),
+        "spawn_agent",
+        function_payload(json!({
+            "message": "inspect this repo"
+        })),
+    );
+    Arc::get_mut(&mut invocation.step_context)
+        .expect("unshared invocation step")
+        .serial_batch = Some(Arc::clone(&batch));
+
+    let output = SpawnAgentHandler::default()
+        .handle(invocation)
+        .await
+        .expect("a spawn call dispatched after the seal should still succeed");
+    let (content, _) = expect_text_output(output);
+    let result: SpawnAgentResult =
+        serde_json::from_str(&content).expect("spawn_agent result should be json");
+    let agent_id = parse_agent_id(&result.agent_id);
+    assert_eq!(
+        batch.child_for("call-1"),
+        None,
+        "the sealed batch must not attribute the child to any entry"
+    );
+    assert!(
+        !session
+            .services
+            .local_agent_runtime
+            .is_serial_worker(agent_id),
+        "a child no deferred entry owns must keep its ordinary completion mail"
+    );
+}
+
 #[tokio::test]
 async fn spawn_agent_fork_context_rejects_agent_type_override() {
     let (mut session, mut turn) = make_session_and_context().await;
@@ -981,6 +1043,92 @@ async fn multi_agent_v2_full_history_fork_inherits_root_service_tier() {
     assert_eq!(
         snapshot.service_tier,
         Some(ServiceTier::Fast.request_value().to_string())
+    );
+}
+
+/// V2 half of the post-seal fallback: a spawn that `register_child` does not attribute (because the
+/// batch is sealed and holds no current entry) must keep its ordinary completion mail.
+#[tokio::test]
+async fn spawn_agent_v2_post_seal_fallback_does_not_mark_serial_worker() {
+    #[derive(Debug, Deserialize)]
+    struct SpawnAgentResult {
+        task_name: String,
+    }
+
+    let (mut session, turn) = make_session_and_context().await;
+    let mut turn = turn
+        .with_model("gpt-5.5".to_string(), &session.services.models_manager)
+        .await;
+    let mut config = (*turn.config).clone();
+    config
+        .features
+        .enable(Feature::MultiAgentV2)
+        .expect("test config should allow feature update");
+    let manager = thread_manager();
+    let root = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await
+        .expect("root thread should start");
+    set_agent_control(
+        &mut session,
+        root.thread
+            .session
+            .services
+            .local_agent_runtime
+            .control(root.thread.session.session_id()),
+    );
+    session.thread_id = root.thread_id;
+    set_turn_config(&mut turn, config);
+    let session_source = turn.session_source.clone();
+    let session = Arc::new(session);
+    let batch = Arc::new(crate::session::serial_batch::SerialBatch::new(
+        ThreadId::new(),
+        None,
+        CancellationToken::new(),
+    ));
+    assert_eq!(batch.seal(), 0, "an empty batch seals closed");
+    let mut invocation = invocation(
+        Arc::clone(&session),
+        Arc::new(turn),
+        "spawn_agent",
+        function_payload(json!({
+            "message": "inspect this repo",
+            "task_name": "fresh_agent",
+            "fork_turns": "none"
+        })),
+    );
+    Arc::get_mut(&mut invocation.step_context)
+        .expect("unshared invocation step")
+        .serial_batch = Some(Arc::clone(&batch));
+
+    let output = SpawnAgentHandlerV2::default()
+        .handle(invocation)
+        .await
+        .expect("a V2 spawn dispatched after the seal should still succeed");
+    let (content, _) = expect_text_output(output);
+    let result: SpawnAgentResult =
+        serde_json::from_str(&content).expect("spawn_agent result should be json");
+    let child_thread_id = session
+        .services
+        .local_agent_runtime
+        .resolve_agent_reference(
+            session.thread_id,
+            &session_source,
+            result.task_name.as_str(),
+        )
+        .await
+        .expect("spawned task name should resolve");
+    assert_eq!(
+        batch.child_for("call-1"),
+        None,
+        "the sealed batch must not attribute the V2 child to any entry"
+    );
+    assert!(
+        !session
+            .services
+            .local_agent_runtime
+            .is_serial_worker(child_thread_id),
+        "a V2 child no deferred entry owns must keep its ordinary completion mail"
     );
 }
 

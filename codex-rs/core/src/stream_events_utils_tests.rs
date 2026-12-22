@@ -8,6 +8,7 @@ use super::last_assistant_message_from_item;
 use super::response_item_may_include_external_context;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::environment_selection::TurnEnvironmentState;
+use crate::session::serial_batch::SerialBatch;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
@@ -24,6 +25,7 @@ use codex_extension_api::TurnItemContributor;
 use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_protocol::ResponseItemId;
+use codex_protocol::ThreadId;
 use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::MessageFileEnvironment;
 use codex_protocol::items::TurnItem;
@@ -411,7 +413,11 @@ async fn handle_non_tool_response_item_runs_turn_item_contributors_only_when_req
     assert_eq!(text, "hello world");
 }
 
-async fn output_context(session: Arc<Session>, turn_context: Arc<TurnContext>) -> HandleOutputCtx {
+async fn output_context(
+    session: Arc<Session>,
+    turn_context: Arc<TurnContext>,
+    serial_batch: Option<Arc<SerialBatch>>,
+) -> HandleOutputCtx {
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     let (registry, hosted_specs) =
         tool_registry_for_test_step(&session, step_context.as_ref()).await;
@@ -422,7 +428,12 @@ async fn output_context(session: Arc<Session>, turn_context: Arc<TurnContext>) -
         hosted_specs,
         &Default::default(),
     ));
-    let step_context = step_context.with_tool_router_for_test(router);
+    let mut step_context = step_context.with_tool_router_for_test(router);
+    if let Some(serial_batch) = serial_batch {
+        Arc::get_mut(&mut step_context)
+            .expect("test step context is unshared before the tool runtime takes it")
+            .serial_batch = Some(serial_batch);
+    }
     let tracker = Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new()));
     let tool_runtime =
         ToolCallRuntime::new(Arc::clone(&session), Arc::clone(&step_context), tracker);
@@ -441,7 +452,7 @@ async fn handle_output_item_done_returns_contributed_last_agent_message() {
     let mut builder = codex_extension_api::ExtensionRegistryBuilder::new();
     builder.turn_item_contributor(Arc::new(RewriteAgentMessageContributor));
     session.services.extensions = Arc::new(builder.build());
-    let mut ctx = output_context(Arc::new(session), Arc::new(turn_context)).await;
+    let mut ctx = output_context(Arc::new(session), Arc::new(turn_context), None).await;
     let item = assistant_output_text("original assistant text");
 
     let output = handle_output_item_done(
@@ -470,7 +481,7 @@ async fn direct_results_keep_their_own_records_when_call_ids_repeat() {
         },
     )
     .await;
-    let mut ctx = output_context(Arc::clone(&session), turn_context).await;
+    let mut ctx = output_context(Arc::clone(&session), turn_context, None).await;
     let mut pending = Vec::new();
     for step in ["read", "write"] {
         let arguments = json!({"plan": [{"step": step, "status": "in_progress"}]});
@@ -585,6 +596,63 @@ async fn direct_results_keep_their_own_records_when_call_ids_repeat() {
         .await
         .expect("plan result after capture re-enabled");
     assert!(result.item.executed_tool_call_metadata().is_none());
+}
+
+/// A call whose response is already sealed dispatches through the ordinary path: the batch refuses
+/// it, so the recorded `function_call` still gets exactly one output and leaves no ledger entry.
+#[tokio::test]
+async fn sealed_serial_batch_dispatches_late_call_instead_of_dropping_it() {
+    let (session, turn_context, _events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config.update_plan_enabled = true;
+        },
+    )
+    .await;
+    let batch = Arc::new(SerialBatch::new(
+        ThreadId::new(),
+        None,
+        CancellationToken::new(),
+    ));
+    assert_eq!(batch.seal(), 0, "an empty batch seals closed");
+    let mut ctx =
+        output_context(Arc::clone(&session), turn_context, Some(Arc::clone(&batch))).await;
+    assert!(ctx.step_context.serial_local());
+    let call = serde_json::from_value(json!({
+        "type": "function_call", "call_id": "late-call", "name": "update_plan",
+        "arguments": "{\"plan\": []}",
+    }))
+    .expect("direct input");
+
+    let result = handle_output_item_done(
+        &mut ctx, call, /*previously_active_item*/ None, /*moderation*/ None,
+    )
+    .await
+    .expect("late call should be handled");
+    assert!(result.needs_follow_up);
+    let envelope = result
+        .tool_future
+        .expect("a sealed batch must dispatch the call eagerly")
+        .await
+        .expect("fallback dispatch should produce the call output");
+    let ResponseItem::FunctionCallOutput {
+        call_id: output_call_id,
+        output,
+        ..
+    } = &envelope.item
+    else {
+        panic!("expected plan output");
+    };
+    assert_eq!(output_call_id.as_deref(), Some("late-call"));
+    assert_eq!(output.text_content(), Some("Plan updated"));
+    assert_eq!(batch.len(), 0, "the refused call must not enter the queue");
+    assert_eq!(
+        batch.unsettled(),
+        0,
+        "the refused call owes no ledger entry"
+    );
+    assert!(batch.sealed());
 }
 
 #[test_case::test_case(false; "default_mode")]

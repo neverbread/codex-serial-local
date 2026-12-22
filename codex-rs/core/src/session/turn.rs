@@ -3714,10 +3714,11 @@ enum WorkerReleaseState {
 /// Joins one spawned worker, with every stop path able to cut the wait short.
 ///
 /// The join token is a child of the batch's stop scope, so steering, preemption, turn cancellation
-/// and tool cancellation all reach the worker. Cancelling it is what terminates the child:
-/// `join_agent` requests the child's termination when its token fires. The release is a separate
-/// step in the drain, deliberately: it is the one unbounded-ish wait in a batch entry, and putting
-/// it inside the join would hide it behind a function that looks cheap.
+/// and tool cancellation all reach the worker. The outer stop arms return immediately and drop
+/// `join_agent` instead of awaiting its own terminate-and-report path: that path waits up to
+/// `TERMINATE_WINDOW` inline, ahead of the queued calls' outputs, which is exactly the window the
+/// drain defers its release to avoid. The child is left for the batch's release step, which runs
+/// after the remaining calls are answered or in the turn-abort teardown if this drain is cut short.
 async fn join_serial_worker(
     control: &crate::agent::control::LocalAgentControl,
     child: ThreadId,
@@ -3825,10 +3826,10 @@ async fn release_joined_worker(
             ))
         }
     };
-    if matches!(state, WorkerReleaseState::Freed) {
-        batch.retire_pending_release(child);
-        batch.counters().note_worker_released();
-    }
+    // Once this bounded wait returned, a leaked worker is reported by the caller and the batch
+    // stops; leaving it pending would make the end-of-batch loop wait the whole window a second
+    // time. A wait that is aborted mid-await is the only case teardown has to finish.
+    batch.finish_worker_release(child, matches!(state, WorkerReleaseState::Freed));
     state
 }
 

@@ -3538,7 +3538,9 @@ fn validate_multi_agent_v2_wait_timeout(label: &str, value: i64) -> std::io::Res
 /// `1 + 1` and then loses one for the root turn (`resolve_multi_agent_v2_config` and
 /// `effective_agent_max_threads`), so it means one worker, while an explicit
 /// `features.multi_agent_v2.max_concurrent_threads_per_session = 1` stays at one and
-/// resolves to effective capacity `0`, so the first spawn fails.
+/// resolves to effective capacity `0`, so the first spawn fails. No explicit value of the
+/// V2 key is accepted in serial local mode, so it is refused with one message naming the
+/// supported spelling rather than a limit number that contradicts itself.
 fn validate_serial_local_thread_limits(
     agent_max_threads: Option<usize>,
     multi_agent_v2_max_threads: Option<usize>,
@@ -3548,20 +3550,16 @@ fn validate_serial_local_thread_limits(
         agent_max_threads,
     )?;
     let v2_label = "features.multi_agent_v2.max_concurrent_threads_per_session";
-    validate_serial_local_thread_limit(v2_label, multi_agent_v2_max_threads)?;
-    if multi_agent_v2_max_threads.is_some_and(|max_threads| max_threads <= 1) {
+    if let Some(max_threads) = multi_agent_v2_max_threads {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "{v2_label} must be at least 2 when agents.subagent_execution_mode is \
-                 \"serial_local\": {v2_label} is root-inclusive, so {max} leaves \
-                 {slots} for subagent workers once the root turn is counted and the first \
-                 spawn fails. Set agents.max_concurrent_threads_per_session = 1 instead; \
-                 that key is resolved root-inclusive too, so 1 means one worker.",
-                max = multi_agent_v2_max_threads.unwrap_or_default(),
-                slots = multi_agent_v2_max_threads
-                    .unwrap_or_default()
-                    .saturating_sub(1),
+                "{v2_label} = {max_threads} cannot be used when \
+                 agents.subagent_execution_mode is \"serial_local\": this key is \
+                 root-inclusive, so the root turn consumes one slot, and serial local mode \
+                 keeps exactly one subagent worker running at a time. Remove this setting \
+                 and use agents.max_concurrent_threads_per_session = 1 instead; that key \
+                 is resolved root-inclusive too, so 1 means one worker."
             ),
         ));
     }
@@ -4498,7 +4496,14 @@ impl Config {
             max_bytes: rollout_trace.max_bytes.unwrap_or(defaults.max_bytes),
         };
 
-        if multi_agent_v2.max_concurrent_threads_per_session == 0 {
+        let subagent_execution_mode = cfg
+            .agents
+            .as_ref()
+            .and_then(|agents| agents.subagent_execution_mode)
+            .unwrap_or_default();
+        if multi_agent_v2.max_concurrent_threads_per_session == 0
+            && subagent_execution_mode != SubagentExecutionMode::SerialLocal
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "features.multi_agent_v2.max_concurrent_threads_per_session must be at least 1",
@@ -4550,11 +4555,6 @@ impl Config {
                 "agents.max_concurrent_threads_per_session must be at least 1",
             ));
         }
-        let subagent_execution_mode = cfg
-            .agents
-            .as_ref()
-            .and_then(|agents| agents.subagent_execution_mode)
-            .unwrap_or_default();
         if subagent_execution_mode == SubagentExecutionMode::SerialLocal {
             validate_serial_local_thread_limits(
                 agent_max_threads,

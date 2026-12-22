@@ -15,6 +15,8 @@ use codex_core::TurnInputRequest;
 use codex_core::test_support::history_with_tool_call_metadata;
 use codex_features::Feature;
 use codex_protocol::ThreadId;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
@@ -1113,6 +1115,94 @@ async fn serial_local_drain_joins_and_releases_every_worker() -> Result<()> {
     assert!(
         leaked.is_empty(),
         "the drain must release every worker it joined; these are still live: {leaked:?}"
+    );
+
+    Ok(())
+}
+
+/// Gate G6, V1: a serial worker's answer reaches the parent exactly once, as the drained
+/// `function_call_output` under its call ID. The detached V1 completion watcher must not also
+/// inject a `<subagent_notification>` fragment for the same completed worker into the resumed
+/// request or the parent's history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serial_local_v1_worker_result_is_delivered_once_without_a_notification() -> Result<()> {
+    let server = start_mock_server().await;
+    let followup = mount_parent_batch(
+        &server,
+        BATCH_PROMPT,
+        &[spawn_call("call-a", TASK_A)],
+        "call-a",
+        "parent acknowledged the V1 worker",
+    )
+    .await;
+    mount_worker_answer(&server, TASK_A, "call-a", ANSWER_A).await;
+
+    let test = serial_v1(/*max_threads*/ Some(1)).build(&server).await?;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    test.start_text_turn(BATCH_PROMPT).await?;
+    let _worker = next_created(&mut created).await;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    assert_no_further_launch(&mut created);
+
+    let requests = followup.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "a settled V1 batch resumes the parent once"
+    );
+    let request_outputs: Vec<Value> = requests[0]
+        .inputs_of_type("function_call_output")
+        .into_iter()
+        .filter(|item| item.get("call_id").and_then(Value::as_str) == Some("call-a"))
+        .collect();
+    assert_eq!(
+        request_outputs.len(),
+        1,
+        "the resumed parent request carries exactly one output for call-a"
+    );
+    assert!(
+        !requests[0].body_contains_text("<subagent_notification>"),
+        "the V1 completion watcher duplicated the worker result into the parent request"
+    );
+
+    let outputs = recorded_outputs(&test).await;
+    let call_a: Vec<(String, String)> = outputs
+        .into_iter()
+        .filter(|(call_id, _)| call_id == "call-a")
+        .collect();
+    assert_eq!(
+        call_a.len(),
+        1,
+        "history must carry exactly one function_call_output for call-a"
+    );
+    let parsed: Value = serde_json::from_str(&call_a[0].1)
+        .unwrap_or_else(|err| panic!("call-a output must stay a JSON object: {err}"));
+    assert_eq!(
+        parsed.get("status").and_then(Value::as_str),
+        Some("completed"),
+        "the drained output carries the joined status"
+    );
+    assert_eq!(
+        parsed.get("answer").and_then(Value::as_str),
+        Some(ANSWER_A),
+        "the drained output carries the joined answer"
+    );
+
+    let history = history_with_tool_call_metadata(&test.codex).await;
+    assert!(
+        !history.iter().any(|item| match item {
+            ResponseItem::Message { content, .. } => content.iter().any(|span| match span {
+                ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => {
+                    text.contains("<subagent_notification>")
+                }
+                ContentItem::InputImage { .. } | ContentItem::InputAudio { .. } => false,
+            }),
+            _ => false,
+        }),
+        "parent history must not carry a completion-watcher notification for the serial worker"
     );
 
     Ok(())
