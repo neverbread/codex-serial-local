@@ -68,10 +68,16 @@ if ($null -eq $obj) { $obj = New-Object PSObject }
 
 $previous = $null
 $hadKey = $false
+$openPrevious = $null
+$openHadKey = $false
 foreach ($property in $obj.PSObject.Properties) {
     if ($property.Name -eq 'chatgpt.cliExecutable') {
         $hadKey = $true
         $previous = $property.Value
+    }
+    if ($property.Name -eq 'chatgpt.openOnStartup') {
+        $openHadKey = $true
+        $openPrevious = $property.Value
     }
 }
 
@@ -92,6 +98,8 @@ $state | Add-Member -Force -NotePropertyName 'settingsFile' -NotePropertyValue $
 $state | Add-Member -Force -NotePropertyName 'settingsBackup' -NotePropertyValue $backup
 $state | Add-Member -Force -NotePropertyName 'cliExecutablePrevious' -NotePropertyValue $previous
 $state | Add-Member -Force -NotePropertyName 'cliExecutableHadKey' -NotePropertyValue $hadKey
+$state | Add-Member -Force -NotePropertyName 'openOnStartupPrevious' -NotePropertyValue $openPrevious
+$state | Add-Member -Force -NotePropertyName 'openOnStartupHadKey' -NotePropertyValue $openHadKey
 $state | Add-Member -Force -NotePropertyName 'liveSettingsTouched' -NotePropertyValue ([bool]$LiveSettingsFile)
 Write-Utf8NoBom $statePath (($state | ConvertTo-Json -Depth 6) + "`n")
-Write-Host 'state.json updated; cleanup.ps1 will restore this key.'
+Write-Host 'state.json updated; cleanup.ps1 will restore chatgpt.cliExecutable and chatgpt.openOnStartup.'

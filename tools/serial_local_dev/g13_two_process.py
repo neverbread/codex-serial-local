@@ -20,7 +20,10 @@ records for every process: its PID, `tasklist` proof the PID is alive, and its
 ESTABLISHED TCP peers, which is the process topology the gate demands.
 
 Exit status: 0 if the measured peak is 1 (cross-process gate holds), 1 if it is
-greater than 1, 2 on a harness/setup failure.
+greater than 1, 2 on a harness/setup failure or a vacuous measurement (no traffic,
+too few generations for the process count, or a stream that never ended).
+
+    python -I g13_two_process.py --self-test    # asserts the analyzer + verdict on synthetic JSONL
 """
 
 from __future__ import annotations
@@ -237,9 +240,16 @@ def tcp_peers(pid: int) -> list:
 
 
 def analyze_jsonl(path: str) -> dict:
-    """Independent interval sweep over the mock's request/stream_end rows."""
+    """Independent interval sweep over the mock's request/stream_end rows.
+
+    Only POST .../responses rows count as generations (a GET /health or a POST
+    /shutdown is not an inference stream). A span whose stream_end never landed
+    is kept open-ended and counted to the last observed timestamp, so an overlap
+    whose end row is missing cannot be silently undercounted.
+    """
     spans: list[dict] = []
     by_id: dict[int, dict] = {}
+    last_ts = None
     for line in open(path, "r", encoding="utf-8", errors="replace"):
         line = line.strip()
         if not line:
@@ -248,8 +258,14 @@ def analyze_jsonl(path: str) -> dict:
             rec = json.loads(line)
         except json.JSONDecodeError:
             continue
+        ts = rec.get("ts")
+        if isinstance(ts, (int, float)):
+            last_ts = ts if last_ts is None else max(last_ts, ts)
         rid, phase = rec.get("id"), rec.get("phase")
-        if phase == "request" and rec.get("method") == "POST":
+        path_text = str(rec.get("path", "")).rstrip("/")
+        if (phase == "request" and rec.get("method") == "POST"
+                and path_text.endswith("/responses") and isinstance(ts, (int, float))
+                and rid is not None):
             headers = rec.get("headers") or {}
             marker = None
             for key, value in headers.items():
@@ -257,20 +273,28 @@ def analyze_jsonl(path: str) -> dict:
                     marker = value
                     break
             span = {"id": rid, "seq": rec.get("response_seq"), "marker": marker,
-                    "start": rec.get("ts"), "end": None}
+                    "start": ts, "end": None}
             spans.append(span)
             by_id[rid] = span
         elif phase == "stream_end" and rid in by_id:
             span = by_id[rid]
-            span["end"] = rec.get("ts")
+            span["end"] = ts
             span["scenario"] = rec.get("scenario")
             span["duration_ms"] = rec.get("duration_ms")
+
+    cutoff = last_ts
+    if cutoff is None and spans:
+        cutoff = max(s["start"] for s in spans)
+    for span in spans:
+        span["ended"] = span["end"] is not None
+        # An open-ended stream stays active until the last timestamp observed in the log.
+        span["effective_end"] = span["end"] if span["end"] is not None else cutoff
 
     def sweep(items):
         events = []
         for span in items:
             events.append((span["start"], 1))
-            events.append((span["end"], -1))
+            events.append((span["effective_end"], -1))
         events.sort(key=lambda e: (e[0], e[1]))
         active = peak = 0
         for _, delta in events:
@@ -278,25 +302,134 @@ def analyze_jsonl(path: str) -> dict:
             peak = max(peak, active)
         return peak
 
-    closed = [s for s in spans if s["start"] is not None and s["end"] is not None]
+    closed = [s for s in spans if s["ended"]]
     per_marker: dict = {}
-    for marker in sorted({s["marker"] for s in closed}, key=str):
-        per_marker[marker] = sweep([s for s in closed if s["marker"] == marker])
+    for marker in sorted({s["marker"] for s in spans}, key=str):
+        per_marker[marker] = sweep([s for s in spans if s["marker"] == marker])
     cross_pairs = sum(
         1
-        for i, left in enumerate(closed)
-        for right in closed[i + 1:]
+        for i, left in enumerate(spans)
+        for right in spans[i + 1:]
         if left["marker"] != right["marker"]
-        and left["start"] < right["end"] and right["start"] < left["end"]
+        and left["start"] < right["effective_end"] and right["start"] < left["effective_end"]
     )
     return {
+        "generations": len(spans),
         "streams": len(closed),
         "unclosed_streams": len(spans) - len(closed),
-        "peak_all_processes": sweep(closed),
+        "markers_observed": sorted({s["marker"] for s in spans}, key=str),
+        "peak_all_processes": sweep(spans),
         "peak_per_process": per_marker,
         "cross_process_overlapping_pairs": cross_pairs,
-        "spans": closed,
+        "spans": spans,
     }
+
+
+def decide(res: dict, procs: int) -> tuple[int, str]:
+    """Exit code + RESULT line for an analyze_jsonl() result, refusing vacuous PASSes."""
+    if "missing" in res:
+        return 2, (f"FAIL: no mock JSONL ({res['missing']}) - zero traffic observed; "
+                   "refusing a vacuous PASS")
+    generations = int(res.get("generations") or 0)
+    if generations <= 0:
+        return 2, ("FAIL: zero /responses generations observed - nothing was measured; "
+                   "refusing a vacuous PASS")
+    markers = res.get("markers_observed") or []
+    needed = max(1, procs)
+    if procs >= 2 and (generations < needed or len(markers) < procs):
+        return 2, (f"FAIL: not enough observed traffic for a cross-process claim: {generations} "
+                   f"generation(s) from {len(markers)} process marker(s) ({markers}); need at least "
+                   f"{needed} generations from {procs} distinct live processes")
+    peak = int(res.get("peak_all_processes") or 0)
+    unclosed = int(res.get("unclosed_streams") or 0)
+    extra = (f" (includes {unclosed} open-ended stream(s) counted to the last observed ts)"
+             if unclosed else "")
+    if peak > 1:
+        if procs < 2:
+            return 1, f"RESULT: one process only -> in-process gate DID NOT HOLD (peak {peak}{extra})"
+        per = res.get("peak_per_process") or {}
+        per_max = max(per.values() or [0])
+        return 1, (f"RESULT: peak {peak} across {procs} processes -> cross-process exclusion "
+                   f"DOES NOT HOLD (each process was itself capped at {per_max}){extra}")
+    if unclosed > 0:
+        return 2, (f"FAIL: stream never ended - {unclosed} of {generations} /responses streams have "
+                   f"no stream_end row (peak counted them to the last observed ts = {peak}); "
+                   "measurement incomplete, refusing a PASS")
+    if procs < 2:
+        return 0, f"RESULT: one process only -> in-process gate held (peak 1, {generations} generation(s))"
+    return 0, (f"RESULT: peak 1 across {procs} processes ({generations} generations from "
+               f"{len(markers)} markers) -> cross-process exclusion HOLDS")
+
+
+def selftest() -> int:
+    """Assert analyze_jsonl() and decide() on synthetic JSONL; starts no processes."""
+    import shutil
+    import tempfile
+
+    tmp = tempfile.mkdtemp(prefix="g13-selftest-")
+    failures: list[str] = []
+    count = 0
+
+    def request(rid: int, ts: float, marker: str) -> dict:
+        return {"id": rid, "ts": ts, "phase": "request", "method": "POST",
+                "path": "/v1/responses", "headers": {"x-g13-proc": marker}, "response_seq": rid}
+
+    def ended(rid: int, ts: float) -> dict:
+        return {"id": rid, "ts": ts, "phase": "stream_end", "response_seq": rid}
+
+    def observe(ts: float) -> dict:
+        return {"id": 900, "ts": ts, "phase": "request", "method": "GET", "path": "/health"}
+
+    def expect(name: str, procs: int, rows, want_code: int, want_text: str = "") -> None:
+        nonlocal count
+        count += 1
+        if rows is None:
+            res = {"missing": os.path.join(tmp, "absent.jsonl")}
+        else:
+            path = os.path.join(tmp, f"case-{count}.jsonl")
+            with open(path, "w", encoding="utf-8") as fh:
+                for row in rows:
+                    fh.write(json.dumps(row) + "\n")
+            res = analyze_jsonl(path)
+        code, msg = decide(res, procs)
+        ok = code == want_code and (not want_text or want_text.lower() in msg.lower())
+        print(f"[g13 self-test] {'PASS' if ok else 'FAIL'} {name}")
+        print(f"            exit={code} (want {want_code})  {msg}")
+        if not ok:
+            failures.append(name)
+
+    two_serial = [request(1, 1.0, "A"), ended(1, 2.0), request(2, 3.0, "B"), ended(2, 4.0)]
+    two_overlap = [request(1, 1.0, "A"), request(2, 2.0, "B"), ended(1, 3.0), ended(2, 4.0)]
+    non_responses = [
+        {"id": 1, "ts": 1.0, "phase": "request", "method": "GET", "path": "/health"},
+        {"id": 2, "ts": 2.0, "phase": "request", "method": "POST", "path": "/shutdown"},
+        {"id": 3, "ts": 2.5, "phase": "request", "method": "POST", "path": "/v1/nope"},
+    ]
+    try:
+        expect("zero traffic: empty log is FAIL, not PASS", 2, [], 2, "zero /responses")
+        expect("zero traffic: missing log is FAIL", 2, None, 2, "no mock jsonl")
+        expect("zero generations: /health + /shutdown + rejected POST only", 2, non_responses, 2, "zero /responses")
+        expect("procs=2 with 1 generation / 1 marker: insufficient traffic", 2,
+               [request(1, 1.0, "A"), ended(1, 2.0)], 2, "not enough")
+        expect("procs=2 with 2 generations but 1 marker (one process)", 2,
+               [request(1, 1.0, "A"), ended(1, 2.0), request(2, 3.0, "A"), ended(2, 4.0)], 2, "not enough")
+        expect("procs=2 serial, peak 1: exclusion HOLDS", 2, two_serial, 0, "holds")
+        expect("procs=2 overlapping, peak 2: DOES NOT HOLD", 2, two_overlap, 1, "does not hold")
+        expect("open-ended overlap (B never ended) is counted, peak 2: DOES NOT HOLD", 2,
+               [request(1, 1.0, "A"), request(2, 2.0, "B"), ended(1, 3.0), observe(4.0)], 1, "open-ended")
+        expect("open-ended stream without overlap: FAIL 'stream never ended'", 2,
+               [request(1, 1.0, "A"), ended(1, 2.0), request(2, 3.0, "B"), observe(5.0)], 2,
+               "stream never ended")
+        expect("procs=1, one closed generation peak 1: held", 1, [request(1, 1.0, "A"), ended(1, 2.0)], 0, "held")
+        expect("procs=1, two overlapping generations peak 2: DID NOT HOLD", 1,
+               [request(1, 1.0, "A"), request(2, 2.0, "B"), ended(1, 3.0), ended(2, 4.0)], 1, "did not hold")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if failures:
+        print(f"[g13 self-test] {len(failures)} of {count} FAILED: {', '.join(failures)}")
+        return 1
+    print(f"[g13 self-test] OK: {count}/{count} synthetic cases passed (no live process used)")
+    return 0
 
 
 def write_home(path: str, port: int, serial: bool) -> str:
@@ -334,7 +467,11 @@ def main() -> int:
                     help="existing CODEX_HOME to use instead of one this script writes")
     ap.add_argument("--native-control", action="store_true",
                     help="use the generated no-[agents]-table home (gate inert)")
+    ap.add_argument("--self-test", action="store_true",
+                    help="assert the JSONL analyzer + verdict on synthetic logs (starts nothing)")
     args = ap.parse_args()
+    if args.self_test:
+        return selftest()
 
     if not os.path.exists(args.binary):
         log(f"MISSING app-server binary: {args.binary}\n"
@@ -502,23 +639,16 @@ def main() -> int:
         json.dump(report, fh, indent=2, default=str)
 
     j = report["jsonl"]
-    peak = j.get("peak_all_processes", 0)
     log(f"report -> {out_path}")
-    log(f"processes={args.procs} streams={j.get('streams')} "
-        f"PEAK_CONCURRENT_GENERATIONS={peak} "
+    log(f"processes={args.procs} generations={j.get('generations', 0)} "
+        f"closed={j.get('streams', 0)} unclosed={j.get('unclosed_streams', 0)} "
+        f"PEAK_CONCURRENT_GENERATIONS={j.get('peak_all_processes', 0)} "
         f"per_process_peak={j.get('peak_per_process')} "
+        f"markers={j.get('markers_observed')} "
         f"cross_process_overlap_pairs={j.get('cross_process_overlapping_pairs')}")
-    if args.procs < 2:
-        log(f"RESULT: one process only -> in-process gate {'held' if peak == 1 else 'DID NOT HOLD'} "
-            f"(peak {peak}); run with --procs 2 or more to test cross-process exclusion")
-        return 0 if peak == 1 else 1
-    if peak <= 1:
-        log("RESULT: peak 1 across processes -> cross-process exclusion HOLDS")
-        return 0
-    log(f"RESULT: peak {peak} across {args.procs} processes -> cross-process exclusion "
-        f"DOES NOT HOLD (each process was itself capped at "
-        f"{max(j.get('peak_per_process', {}).values() or [0])})")
-    return 1
+    code, message = decide(j, args.procs)
+    log(message)
+    return code
 
 
 if __name__ == "__main__":

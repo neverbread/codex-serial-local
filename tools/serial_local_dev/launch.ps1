@@ -53,15 +53,48 @@ if (-not $SkipMock) {
     if (-not $python) { Write-Host 'python not on PATH - start mock_responses_server.py yourself, then re-run with -SkipMock.' -ForegroundColor Red; exit 1 }
     $mock = Start-Process -FilePath $python.Source -ArgumentList $mockArgs -PassThru
     Write-Host ("mock started pid={0} on http://127.0.0.1:{1}/v1 (log: {2})" -f $mock.Id, $state.mockPort, $state.mockLog)
+    # Poll /health to a bounded deadline and require the mock's OWN pid back: a stale
+    # mock already holding the port (or one that failed to bind) must be a hard FAIL,
+    # not a warning after a fixed sleep.
+    $readyDeadline = (Get-Date).AddSeconds(15)
+    $ready = $false
+    $healthLine = ''
+    $lastHealthErr = ''
+    $mockScriptPath = Join-Path $PSScriptRoot 'mock_responses_server.py'
+    while (-not $ready -and (Get-Date) -lt $readyDeadline) {
+        if ($mock.HasExited) { break }
+        try {
+            $resp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 ("http://127.0.0.1:{0}/health" -f $state.mockPort)
+            $h = $resp.Content | ConvertFrom-Json
+            $healthLine = ("pid={0} ok={1} requests={2} active={3} peak={4}" -f $h.pid, $h.ok, $h.requests, $h.active, $h.peak)
+            $ownPid = $false
+            if ($h.ok -eq $true -and $null -ne $h.pid) {
+                $reportedPid = [int]$h.pid
+                if ($reportedPid -eq $mock.Id) { $ownPid = $true }
+                else {
+                    # `py` launcher spawns a python child: accept only a direct child of
+                    # THIS launch's pid running our script, never an unrelated stale server.
+                    $hp = Get-CimInstance Win32_Process -Filter "ProcessId=$reportedPid" -ErrorAction SilentlyContinue
+                    if ($hp -and ([int]$hp.ParentProcessId -eq $mock.Id) -and $hp.CommandLine -and
+                        $hp.CommandLine.ToLowerInvariant().Contains($mockScriptPath.ToLowerInvariant())) { $ownPid = $true }
+                }
+            }
+            if ($ownPid) { $ready = $true; break }
+            $lastHealthErr = ("/health answered by pid {0} (ok={1}), not our mock pid {2}" -f $h.pid, $h.ok, $mock.Id)
+        } catch {
+            $lastHealthErr = $_.Exception.Message
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not $ready) {
+        $why = if ($mock.HasExited) { "mock process pid $($mock.Id) exited (port $($state.mockPort) may be held by another server)" } elseif ($lastHealthErr) { $lastHealthErr } else { "no answer within 15 s" }
+        Write-Host ("mock readiness FAILED: {0}; last health: {1}" -f $why, $(if ($healthLine) { $healthLine } else { $lastHealthErr })) -ForegroundColor Red
+        if (-not $mock.HasExited) { Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue }
+        exit 1
+    }
+    Write-Host ("mock ready: {0}" -f $healthLine)
     # The window belongs to the engineer; cleanup.ps1 only stops what it can match
     # to this script path.
-    Start-Sleep -Milliseconds 500
-    try {
-        $health = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 ("http://127.0.0.1:{0}/health" -f $state.mockPort)
-        Write-Host ("mock health: {0}" -f $health.Content)
-    } catch {
-        Write-Host "mock did not answer /health - check its window." -ForegroundColor Yellow
-    }
     $state | Add-Member -Force -NotePropertyName 'mockPid' -NotePropertyValue $mock.Id
     [System.IO.File]::WriteAllText($statePath, (($state | ConvertTo-Json -Depth 6) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 }

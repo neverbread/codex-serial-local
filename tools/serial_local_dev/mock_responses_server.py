@@ -38,6 +38,12 @@ Usage:
 
 Nothing here leaves 127.0.0.1, no credentials are read or logged, and the only
 non-/responses paths served are /health and /shutdown.
+
+The JSONL log is truncated when a server starts (one mock run = one log) so
+successive runs do not stack; verify_backend.ps1 additionally bounds its sweep
+at the staging timestamp. Only POST .../responses is counted as an active
+generation; /health and rejected POSTs are logged but never enter/leave a
+generation, and every generation's try/finally writes exactly one stream_end.
 """
 
 from __future__ import annotations
@@ -46,6 +52,7 @@ import argparse
 import gzip
 import io
 import json
+import os
 import sys
 import threading
 import time
@@ -63,10 +70,11 @@ def utc_now() -> tuple[str, float]:
 
 
 class Logger:
-    """Append-only JSONL. One line per phase, monotonic `id` per request."""
+    """JSONL log, truncated at server start (one run = one log). One line per phase,
+    monotonic `id` per request. `active`/`peak` count /responses generations only."""
 
     def __init__(self, path: str) -> None:
-        self._fh = open(path, "a", encoding="utf-8", newline="\n") if path else None
+        self._fh = open(path, "w", encoding="utf-8", newline="\n") if path else None
         self._lock = threading.Lock()
         self.next_id = 0
         self.responses_seen = 0
@@ -246,13 +254,21 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def _read_body(self) -> bytes:
-        length = int(self.headers.get("Content-Length") or 0)
-        if not length:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
             return b""
-        body = self.rfile.read(length)
-        while len(body) < length:  # defensive: short read
-            body += self.rfile.read(length - len(body))
-        return body
+        if length <= 0:
+            return b""
+        parts: list[bytes] = []
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(remaining)
+            if not chunk:  # EOF / client closed mid-body: stop instead of spinning forever
+                break
+            parts.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(parts)
 
     def _log_headers(self) -> dict:
         out: dict[str, object] = {}
@@ -308,7 +324,7 @@ class Handler(BaseHTTPRequestHandler):
             }
         )
         if self.path.rstrip("/") in ("/health", "/v1/health"):
-            self._text(200, json.dumps({"ok": True, "requests": log.next_id, "active": log.active, "peak": log.peak}))
+            self._text(200, json.dumps({"ok": True, "pid": os.getpid(), "requests": log.next_id, "active": log.active, "peak": log.peak}))
         elif self.path.rstrip("/") in ("/shutdown", "/v1/shutdown"):
             self._text(200, json.dumps({"shutting_down": True}))
             self._schedule_shutdown()
@@ -321,74 +337,76 @@ class Handler(BaseHTTPRequestHandler):
         request_id = log.next_request_id()
         started_iso, started = utc_now()
         raw = self._read_body()
-        active = log.enter()
-        record = {
-            "id": request_id,
-            "t": started_iso,
-            "ts": started,
-            "phase": "request",
-            "method": "POST",
-            "path": self.path,
-            "active_requests": active,
-            "headers": self._log_headers(),
-        }
-        record.update(summarize_body(raw, self.headers.get("Content-Encoding")))
         is_responses = self.path.rstrip("/").endswith("/responses")
         seq = log.next_response_seq() if is_responses else None
-        if seq is not None:
-            record["response_seq"] = seq
-        log.write(record)
-
-        if self.path.rstrip("/").endswith("/shutdown"):
-            self._text(200, json.dumps({"shutting_down": True}))
-            log.leave()
-            self._schedule_shutdown()
-            return
-        if not is_responses:
-            self._text(403, json.dumps({"error": "only /v1/responses is served", "path": self.path}))
-            log.leave()
-            return
-
-        scenario = self._scenario(seq)
-        events = build_events(seq, cfg, scenario)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        sent = 0
+        # Only generation requests are counted and balanced; /health, /shutdown and
+        # rejected POSTs never enter, so they cannot leak or inflate the peak.
+        active = log.enter() if is_responses else None
         error: str | None = None
+        scenario: str | None = None
+        sent = 0
         try:
+            record = {
+                "id": request_id,
+                "t": started_iso,
+                "ts": started,
+                "phase": "request",
+                "method": "POST",
+                "path": self.path,
+                "headers": self._log_headers(),
+            }
+            if active is not None:
+                record["active_requests"] = active
+            if seq is not None:
+                record["response_seq"] = seq
+            record.update(summarize_body(raw, self.headers.get("Content-Encoding")))
+            log.write(record)
+
+            if not is_responses:
+                if self.path.rstrip("/").endswith("/shutdown"):
+                    self._text(200, json.dumps({"shutting_down": True}))
+                    self._schedule_shutdown()
+                else:
+                    self._text(403, json.dumps({"error": "only /v1/responses is served", "path": self.path}))
+                return
+
+            scenario = self._scenario(seq)
+            events = build_events(seq, cfg, scenario)
+            # Headers are sent inside the try so a disconnect anywhere still reaches
+            # the single finally and balances enter/leave.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
             for index, event in enumerate(events):
                 self.wfile.write(frame(event))
                 self.wfile.flush()
                 sent += 1
-                # Hold the stream open mid-flight so two overlapping generations are
-                # observable as an interval overlap in the JSONL, not just as two rows.
+                # Hold the stream open exactly once, mid-flight, so two overlapping
+                # generations are observable as an interval overlap in the JSONL.
                 if index == 0 and cfg.hold_seconds > 0:
                     time.sleep(cfg.hold_seconds)
-        except (BrokenPipeError, ConnectionResetError) as exc:
-            error = f"client disconnected: {exc}"
+        except OSError as exc:  # BrokenPipe/ConnectionReset/Aborted on disconnect, etc.
+            error = f"connection failed: {exc}"
         finally:
-            remaining = len(events) - sent
-            if not error and cfg.hold_seconds > 0 and remaining > 0:
-                time.sleep(cfg.hold_seconds)
-            ended_iso, ended = utc_now()
-            log.write(
-                {
-                    "id": request_id,
-                    "t": ended_iso,
-                    "ts": ended,
-                    "phase": "stream_end",
-                    "response_seq": seq,
-                    "scenario": scenario,
-                    "events_sent": sent,
-                    "duration_ms": round((ended - started) * 1000, 1),
-                    "active_requests": log.leave(),
-                    "error": error,
-                }
-            )
+            if is_responses:
+                ended_iso, ended = utc_now()
+                log.write(
+                    {
+                        "id": request_id,
+                        "t": ended_iso,
+                        "ts": ended,
+                        "phase": "stream_end",
+                        "response_seq": seq,
+                        "scenario": scenario,
+                        "events_sent": sent,
+                        "duration_ms": round((ended - started) * 1000, 1),
+                        "active_requests": log.leave(),
+                        "error": error,
+                    }
+                )
             self.close_connection = True
 
 
@@ -461,8 +479,19 @@ def self_test() -> int:
     except urllib.error.HTTPError as exc:
         if exc.code != 404:
             failures.append(f"GET /nope returned {exc.code}, expected 404")
-    finally:
-        httpd.shutdown()
+    # A rejected POST is not a generation: it must neither raise the peak nor leak active.
+    reject = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/nope", data=b"{}",
+        headers={"content-type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(reject, timeout=5):
+            failures.append("POST /v1/nope unexpectedly succeeded")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 403:
+            failures.append(f"POST /v1/nope returned {exc.code}, expected 403")
+    if log.peak != 2 or log.active != 0:
+        failures.append(f"rejected POST changed counters: peak={log.peak} (want 2) active={log.active} (want 0)")
+    httpd.shutdown()
     print("[self-test] logged JSONL:")
     with open(log_path, encoding="utf-8") as fh:
         for line in fh:
@@ -471,7 +500,7 @@ def self_test() -> int:
         print("[self-test] FAIL: " + "; ".join(failures))
         return 1
     responses_requests = sum(1 for line in open(log_path, encoding="utf-8") if '"phase":"request"' in line and "/v1/responses" in line)
-    print(f"[self-test] OK: {responses_requests} /v1/responses requests + 1 rejected GET logged, peak concurrency {log.peak}")
+    print(f"[self-test] OK: {responses_requests} /v1/responses requests + 1 rejected GET + 1 rejected POST logged, peak concurrency {log.peak}")
     return 0
 
 

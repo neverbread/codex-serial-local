@@ -41,6 +41,8 @@ $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
 $stagedExe = $state.stagedExe
 $marker = $state.marker
 $created = [DateTime]::Parse($state.createdAtUtc).ToUniversalTime()
+$epochUtc = [DateTime]::Parse('1970-01-01T00:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
+$runCutoffTs = ($created - $epochUtc).TotalSeconds
 if (-not $MockLog) { $MockLog = $state.mockLog }
 # Provenance of the run, straight from state.json (stage_package.ps1 writes it).
 $stagedItem = if (Test-Path -LiteralPath $state.stagedExe -PathType Leaf) { Get-Item -LiteralPath $state.stagedExe } else { $null }
@@ -109,11 +111,12 @@ if ($Probe) {
     if ($curl) {
         $out = & curl.exe -sS -N -X POST ("http://127.0.0.1:{0}/v1/responses" -f $state.mockPort) `
             -H 'content-type: application/json' -H ("x-serial-dev-marker: {0}" -f $marker) `
+            -H 'x-serial-dev-probe: 1' `
             --data-binary ("@{0}" -f $bodyPath) 2>&1 | Out-String
     } else {
         $out = (Invoke-WebRequest -UseBasicParsing -Method Post -TimeoutSec 20 `
             -Uri ("http://127.0.0.1:{0}/v1/responses" -f $state.mockPort) `
-            -Headers @{ 'content-type' = 'application/json'; 'x-serial-dev-marker' = $marker } `
+            -Headers @{ 'content-type' = 'application/json'; 'x-serial-dev-marker' = $marker; 'x-serial-dev-probe' = '1' } `
             -InFile $bodyPath).Content
     }
     Info 'probe' ("curl/Invoke-WebRequest stream: " + ($out -split "`n" | Select-Object -First 2 | Out-String).Trim())
@@ -126,33 +129,54 @@ if (Test-Path -LiteralPath $MockLog -PathType Leaf) {
         if ($line.Trim().Length -eq 0) { continue }
         try { $events += ($line | ConvertFrom-Json) } catch { Info 'mock log' ("unparsable line skipped: " + $line.Substring(0, [Math]::Min(80, $line.Length))) }
     }
-    $requests = @($events | Where-Object { $_.phase -eq 'request' -and $_.method -eq 'POST' })
-    $withMarker = @($requests | Where-Object { $_.headers.'x-serial-dev-marker' -eq $marker })
-    Check 'requests reached the mock' ($requests.Count -gt 0) ("{0} POST /v1/responses in {1}" -f $requests.Count, $MockLog)
+    # Bound the sweep at the run cutoff (staging time, UTC): the log is truncated
+    # per mock run now, but an old appended or surviving file still cannot leak rows
+    # from a previous run into this run's count. Only POST .../responses rows are
+    # generations; GET /health, /shutdown and rejected POSTs are logged but excluded.
+    $runEvents = @($events | Where-Object { $_.phase -and $null -ne $_.ts -and [double]$_.ts -ge $runCutoffTs })
+    $requests = @($runEvents | Where-Object { $_.phase -eq 'request' -and $_.method -eq 'POST' -and ([string]$_.path) -match '/responses/?$' })
+    $probeRequests = @($requests | Where-Object { ([string]$_.headers.'x-serial-dev-probe') -eq '1' })
+    $panelRequests = @($requests | Where-Object { ([string]$_.headers.'x-serial-dev-probe') -ne '1' })
+    $claimRequests = @(if ($RequirePanel) { $panelRequests } else { $requests })
+    $claimIds = @{}
+    foreach ($r in $claimRequests) { $claimIds[[int]$r.id] = $true }
+    $withMarker = @($claimRequests | Where-Object { $_.headers.'x-serial-dev-marker' -eq $marker })
+    $trafficNote = if ($RequirePanel) { " panel /v1/responses requests ($($probeRequests.Count) probe request(s) excluded - a probe cannot self-satisfy this check)" } else { " POST /v1/responses requests" }
+    Check 'requests reached the mock' ($claimRequests.Count -gt 0) ("{0}{1} in {2} (rows with ts >= staging time {3:u})" -f $claimRequests.Count, $trafficNote, $MockLog, $created)
     if ($RequirePanel) {
         Check "requests carry the disposable-home marker $marker" ($withMarker.Count -gt 0) `
-            ("{0}/{1} requests carry the marker that only the disposable CODEX_HOME config.toml sets" -f $withMarker.Count, $requests.Count)
+            ("{0}/{1} panel requests carry the marker that only the disposable CODEX_HOME config.toml sets" -f $withMarker.Count, $claimRequests.Count)
     } else {
-        Info "requests carry marker" ("{0}/{1} (a marker hit proves the app-server loaded $((Join-Path $state.homeDir 'config.toml')))" -f $withMarker.Count, $requests.Count)
+        Info "requests carry marker" ("{0}/{1} (a marker hit proves the app-server loaded $((Join-Path $state.homeDir 'config.toml')))" -f $withMarker.Count, $claimRequests.Count)
     }
-    foreach ($r in $requests) {
+    foreach ($r in $claimRequests) {
         Info 'request' ("#{0} {1} model={2} input_items={3} prior_calls={4}" -f $r.id, $r.t, $r.model, $r.input_item_count, $(if ($r.prior_function_calls) { $r.prior_function_calls -join ',' } else { '-' }))
         if ($r.tool_names) {
             $ma = @($r.tool_names | Where-Object { $_ -match 'multi_agent_v1|collaboration' })
             Info '  tools' ("multi-agent surface: {0}" -f $(if ($ma.Count) { $ma -join ' ' } else { 'none advertised -> script the mock with --tool-name exec_command instead' }))
         }
     }
-    $toolStreams = @($events | Where-Object { $_.phase -eq 'stream_end' -and $_.scenario -eq 'tools' })
+    if ($RequirePanel -and $probeRequests.Count -gt 0) {
+        Info 'probe requests excluded' ("{0} /responses request(s) carried x-serial-dev-probe (model {1}) and are not part of the panel claim" -f $probeRequests.Count, $probeRequests[0].model)
+    }
+    $toolStreams = @($runEvents | Where-Object { $_.phase -eq 'stream_end' -and $_.scenario -eq 'tools' -and $claimIds.ContainsKey([int]$_.id) })
     if ($toolStreams.Count -gt 0) {
         Info 'scripted tool batch' ("{0} stream(s) served N parallel calls: {1} events each" -f $toolStreams.Count, ($toolStreams[0].events_sent))
     }
-    # peak concurrency: sweep request-start / stream-end intervals
+    # peak concurrency: sweep request-start / stream-end intervals for this run only
     $endById = @{}
-    foreach ($e in $events) { if ($e.phase -eq 'stream_end') { $endById[[int]$e.id] = [double]$e.ts } }
+    foreach ($e in $runEvents) { if ($e.phase -eq 'stream_end' -and $null -ne $e.ts) { $endById[[int]$e.id] = [double]$e.ts } }
+    $lastObservedTs = $runCutoffTs
+    foreach ($e in $runEvents) { if ($null -ne $e.ts -and [double]$e.ts -gt $lastObservedTs) { $lastObservedTs = [double]$e.ts } }
     $points = @()
-    foreach ($r in $requests) {
+    $unclosed = 0
+    foreach ($r in $claimRequests) {
         $points += ,@([double]$r.ts, 1)
         if ($endById.ContainsKey([int]$r.id)) { $points += ,@($endById[[int]$r.id], -1) }
+        else {
+            $unclosed++
+            $points += ,@($lastObservedTs, -1)   # open-ended: counted to the last observed ts, not forever
+        }
     }
     $current = 0; $peak = 0
     foreach ($point in ($points | Sort-Object { $_[0] }, { $_[1] })) {
@@ -160,8 +184,15 @@ if (Test-Path -LiteralPath $MockLog -PathType Leaf) {
         if ($current -gt $peak) { $peak = $current }
     }
     $selfReportedPeak = 0
-    foreach ($e in $events) { if ($e.peak_concurrent_requests -gt $selfReportedPeak) { $selfReportedPeak = [int]$e.peak_concurrent_requests } }
-    Info 'peak concurrent inference streams' ("{0} computed from request/stream_end intervals; mock self-reported peak {1}. One request per generation is guaranteed by request_max_retries=0 / stream_max_retries=0 in config.toml" -f $peak, $selfReportedPeak)
+    foreach ($e in $runEvents) { if ($null -ne $e.peak_concurrent_requests -and [int]$e.peak_concurrent_requests -gt $selfReportedPeak) { $selfReportedPeak = [int]$e.peak_concurrent_requests } }
+    $sweepScope = if ($RequirePanel) { 'panel /v1/responses requests only (probe rows excluded)' } else { 'all /v1/responses requests in this run (the probe included when -Probe runs)' }
+    $peakDetail = ("peak {0} over {1}; {2} request(s) had no stream_end and were counted to the last observed ts {3}; mock self-reported peak {4}; sweep bounded to rows with ts >= staging time {5:u}. One /responses request = one generation (request_max_retries=0 / stream_max_retries=0 in config.toml)" -f $peak, $sweepScope, $unclosed, $lastObservedTs, $selfReportedPeak, $created)
+    if ($RequirePanel) {
+        Check 'peak concurrent inference streams <= 1' ($peak -le 1 -and $claimRequests.Count -gt 0) `
+            ($peakDetail + ". Threshold enforced: <= 1, because the one-window-per-endpoint gate admits at most one generation at a time across the endpoint; peak > 1 is a FAIL row.")
+    } else {
+        Info 'peak concurrent inference streams' ($peakDetail + ". No verdict in this mode: with -Probe the script's single sequential curl makes peak 1 by construction, which is not a claim about Codex scheduling; the <= 1 threshold is enforced only under -RequirePanel.")
+    }
     if ($state.mockLog) { Info 'mock log path' $MockLog }
 } else {
     $msg = "no mock log at $MockLog - start it with .\launch.ps1 (or python mock_responses_server.py --port $($state.mockPort) --log `"$MockLog`")"
@@ -224,11 +255,16 @@ if ($extLogs.Count -gt 0) {
 foreach ($pid2 in $forkPids) {
     try {
         $conns = @(Get-NetTCPConnection -OwningProcess $pid2 -State Established -ErrorAction Stop)
-        $remote = @($conns | ForEach-Object { "{0}:{1}" -f $_.RemoteAddress, $_.RemotePort })
-        $nonLoopback = @($conns | Where-Object { $_.RemoteAddress -notmatch '^(127\.|::1$)' })
-        Check 'fork process talks to loopback only' ($nonLoopback.Count -eq 0) ("{0}" -f $(if ($remote.Count) { $remote -join ', ' } else { 'no established sockets at this instant' }))
+        if ($conns.Count -eq 0) {
+            # An empty set proves nothing: it vacuous-passes the loopback-only claim.
+            Check 'fork process talks to loopback only' $false ("pid {0}: no ESTABLISHED TCP sockets at this instant - an empty set is not evidence of loopback-only (re-run while a generation is in flight, or check by hand)" -f $pid2)
+        } else {
+            $remote = @($conns | ForEach-Object { "{0}:{1}" -f $_.RemoteAddress, $_.RemotePort })
+            $nonLoopback = @($conns | Where-Object { $_.RemoteAddress -notmatch '^(127\.|::1$)' })
+            Check 'fork process talks to loopback only' ($nonLoopback.Count -eq 0) ("{0}" -f $(if ($remote.Count) { $remote -join ', ' } else { 'no established sockets at this instant' }))
+        }
     } catch {
-        Info 'fork process sockets' "Get-NetTCPConnection unavailable for pid $pid2 ($($_.Exception.Message)); re-check with the mock traffic visible"
+        Check 'fork process talks to loopback only' $false ("Get-NetTCPConnection failed for pid {0}: {1}" -f $pid2, $_.Exception.Message)
     }
 }
 

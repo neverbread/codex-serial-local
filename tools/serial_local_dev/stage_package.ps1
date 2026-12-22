@@ -60,7 +60,13 @@ $linkedAnything = $false
 function Place-File([string]$Source, [string]$Destination, [bool]$TryLink) {
     # Hard links only exist within one volume, so -Link silently degrades to a copy
     # when the donor lives on another drive (e.g. the extension on C:, tools on N:).
-    if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force }
+    if (Test-Path -LiteralPath $Destination) {
+        if (Test-Path -LiteralPath $Destination -PathType Container) {
+            Write-Host ("  ! destination is a directory; REFUSING to replace it: {0}" -f $Destination) -ForegroundColor Red
+            exit 1
+        }
+        Remove-Item -LiteralPath $Destination -Force
+    }
     if ($TryLink) {
         try {
             New-Item -ItemType HardLink -Path $Destination -Target $Source -ErrorAction Stop | Out-Null
@@ -96,6 +102,22 @@ if (-not $ForkExe) { $ForkExe = Join-Path $RepoRoot 'codex-rs\target\debug\codex
 if (-not $PackageRoot) { $PackageRoot = Join-Path $PSScriptRoot 'staged' }
 if (-not $HomeDir) { $HomeDir = Join-Path $PSScriptRoot 'codex-home' }
 if (-not $WorkspaceDir) { $WorkspaceDir = Join-Path $PSScriptRoot 'scratch-workspace' }
+
+# Guard every caller-provided path this script creates, overwrites or deletes in:
+# it must resolve strictly inside this kit's tool root, otherwise refuse before
+# touching anything (cleanup.ps1 will only delete targets strictly inside it).
+$toolRoot = (Resolve-Path $PSScriptRoot).Path
+function Assert-KitOwnedPath([string]$Path, [string]$Label) {
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($full -ieq $toolRoot -or
+        -not $full.StartsWith($toolRoot + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host ("REFUSING: {0} resolves outside the tool root {1}: {2} (the kit only writes/deletes strictly inside {1}, so cleanup.ps1 can remove everything it created)" -f $Label, $toolRoot, $full) -ForegroundColor Red
+        exit 1
+    }
+}
+Assert-KitOwnedPath $PackageRoot '-PackageRoot'
+Assert-KitOwnedPath $HomeDir '-HomeDir (CODEX_HOME)'
+Assert-KitOwnedPath $WorkspaceDir '-WorkspaceDir'
 
 Write-Host "== G2 staging ==" -ForegroundColor Cyan
 Write-Host ("repo root     : {0}" -f $RepoRoot)
@@ -217,9 +239,16 @@ if (-not (Test-Path -LiteralPath $configTemplate)) {
 }
 $configText = (Get-Content -LiteralPath $configTemplate -Raw).Replace('__MOCK_PORT__', "$MockPort").Replace('__MARKER__', $marker).Replace('__MODE__', $Mode)
 $configPath = Join-Path $HomeDir 'config.toml'
+$configBackup = $configPath + '.bak'
 if (Test-Path -LiteralPath $configPath) {
-    Copy-Item -LiteralPath $configPath -Destination ($configPath + '.bak') -Force
-    Write-Host "  existing $configPath backed up to config.toml.bak"
+    # Back up once: an existing config.toml.bak (the original before the first
+    # staging overwrite) is never overwritten by a re-stage.
+    if (Test-Path -LiteralPath $configBackup) {
+        Write-Host ("  existing {0} present; prior backup {1} kept (not overwritten)" -f $configPath, $configBackup)
+    } else {
+        Copy-Item -LiteralPath $configPath -Destination $configBackup
+        Write-Host ("  existing {0} backed up to config.toml.bak" -f $configPath)
+    }
 }
 Write-Utf8NoBom $configPath $configText
 Write-Host ("  wrote {0}" -f $configPath)

@@ -77,6 +77,18 @@ function Row([string]$level, [string]$name, [string]$detail) {
     if ($level -eq 'FAIL') { $script:failed++ }
     if ($level -eq 'WARN') { $script:warned++ }
 }
+function Read-TextShared([string]$Path) {
+    # The child holds the redirected stdout/stderr files open; read with ReadWrite
+    # sharing so polling can see output while the probe process is still running.
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+            return $sr.ReadToEnd()
+        } finally { if ($sr) { $sr.Dispose() } }
+    } catch { return '' }
+}
 
 Write-Host '== G14 panel preflight ==' -ForegroundColor Cyan
 Write-Host ("state.json    : {0}" -f $statePath)
@@ -93,17 +105,33 @@ if (-not $SkipPreflight) {
     } else {
         $exe = Get-Item -LiteralPath $state.stagedExe
         Row 'PASS' 'staged binary present' ("{0}`n       mtime {1:yyyy-MM-dd HH:mm:ss}  size {2:N0} bytes" -f $exe.FullName, $exe.LastWriteTime, $exe.Length)
+        # Freshness is judged against the last codex-rs commit read from git at run
+        # time (epoch seconds, UTC), never against the stage-time snapshot in state.json.
         $lastSrc = $null
-        if ($state.lastSourceCommitUtc) { $lastSrc = [DateTime]::Parse($state.lastSourceCommitUtc) }
+        $headNow = $null
+        $gitNote = $null
+        if ($state.repoRoot -and (Test-Path -LiteralPath $state.repoRoot -PathType Container)) {
+            $gitCmd = Get-Command git.exe -ErrorAction SilentlyContinue
+            if (-not $gitCmd) { $gitCmd = Get-Command git -ErrorAction SilentlyContinue }
+            if ($gitCmd) {
+                try {
+                    $ctText = (& $gitCmd.Source -C $state.repoRoot log -1 --format=%ct -- codex-rs | Out-String).Trim()
+                    if ($ctText -match '^\d+$') {
+                        $lastSrc = [DateTimeOffset]::FromUnixTimeSeconds([int64]$ctText).UtcDateTime
+                    } else { $gitNote = "git log --format=%ct returned '$ctText'" }
+                    $headNow = (& $gitCmd.Source -C $state.repoRoot rev-parse --short HEAD | Out-String).Trim()
+                } catch { $gitNote = $_.Exception.Message }
+            } else { $gitNote = 'git is not on PATH' }
+        } else { $gitNote = "repo root missing: $($state.repoRoot)" }
         if ($lastSrc) {
             $exeUtc = $exe.LastWriteTimeUtc
             if ($exeUtc -lt $lastSrc) {
-                Row 'FAIL' 'binary is newer than the last codex-rs commit' ("binary {0:u} is OLDER than codex-rs commit {1:u}`n       that binary has no agents.subagent_execution_mode field: the key falls into the flattened [agents.<role>] map,\n       the config is rejected, and app-server runs native defaults. Rebuild, then re-stage:\n         cd {0}\codex-rs; & ""$env:USERPROFILE\.cargo\bin\cargo.exe"" build -p codex-cli --bin codex\n         .\stage_package.ps1" -f $exeUtc, $lastSrc, $state.repoRoot)
+                Row 'FAIL' 'binary is newer than the last codex-rs commit' ("binary {0:u} (UTC) is OLDER than codex-rs HEAD commit {1:u} (UTC, git log -1 --format=%ct -- codex-rs at run time; HEAD {2})`n       that binary has no agents.subagent_execution_mode field: the key falls into the flattened [agents.<role>] map,\n       the config is rejected, and app-server runs native defaults. Rebuild, then re-stage:\n         cd {0}\codex-rs; & ""$env:USERPROFILE\.cargo\bin\cargo.exe"" build -p codex-cli --bin codex\n         .\stage_package.ps1" -f $exeUtc, $lastSrc, $state.repoRoot)
             } else {
-                Row 'PASS' 'binary is newer than the last codex-rs commit' ("binary {0:u} vs codex-rs HEAD commit {1:u} (HEAD {2})" -f $exeUtc, $lastSrc, $state.headSha)
+                Row 'PASS' 'binary is newer than the last codex-rs commit' ("binary {0:u} (UTC) vs codex-rs HEAD commit {1:u} (UTC) read at run time via git log -1 --format=%ct -- codex-rs (HEAD {2})" -f $exeUtc, $lastSrc, $(if ($headNow) { $headNow } else { "unknown; state.json recorded $($state.headSha)" }))
             }
         } else {
-            Row 'WARN' 'binary is newer than the last codex-rs commit' "state.json has no lastSourceCommitUtc - re-run .\stage_package.ps1 to record git provenance, or compare by hand: Get-Item $($state.stagedExe)"
+            Row 'WARN' 'binary is newer than the last codex-rs commit' ("could not read the last codex-rs commit time from git at run time ({0}); the state.json snapshot ({1}) is NOT used for this verdict - compare by hand: git -C {2} log -1 --format=%ct -- codex-rs" -f $gitNote, $(if ($state.lastSourceCommitUtc) { $state.lastSourceCommitUtc } else { 'none' }), $state.repoRoot)
         }
     }
 
@@ -201,33 +229,58 @@ if (-not $SkipPreflight) {
         New-Item -ItemType Directory -Force -Path (Join-Path $tool 'logs') | Out-Null
         $probeErr = Join-Path $tool 'logs\config-probe-stderr.log'
         $probeOut = Join-Path $tool 'logs\config-probe-stdout.log'
+        $probeIn = Join-Path $tool 'logs\config-probe-stdin.jsonl'
         $prevHome = $env:CODEX_HOME
         $env:CODEX_HOME = $state.homeDir
         $probePid = $null
+        $probeTimeoutSeconds = 20
+        $badPattern = 'Invalid configuration|expected struct AgentRoleToml|must be 1 when|must be at least 2|cannot be enabled with'
         try {
             # The extension's own argv, so the probe tests the same thing the panel starts.
+            # stdin carries one JSON-RPC initialize request: the positive signal is the
+            # app-server answering it (id 1, result), NOT mere silence on stderr.
+            Remove-Item -LiteralPath $probeErr, $probeOut, $probeIn -Force -ErrorAction SilentlyContinue
+            $initLine = '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"g14-probe","title":"g14-probe","version":"0.0.0"},"capabilities":{}}}'
+            [System.IO.File]::WriteAllText($probeIn, $initLine + "`n", (New-Object System.Text.UTF8Encoding($false)))
             $probe = Start-Process -FilePath $state.stagedExe -ArgumentList `
                 @('-c', 'features.code_mode_host=true', '-c', 'features.windows_sandbox_service=true', 'app-server', '--analytics-default-enabled') `
-                -NoNewWindow -RedirectStandardError $probeErr -RedirectStandardOutput $probeOut -PassThru
+                -NoNewWindow -RedirectStandardError $probeErr -RedirectStandardOutput $probeOut -RedirectStandardInput $probeIn -PassThru
             $probePid = $probe.Id
-            Start-Sleep -Seconds 6
-            if (Get-Process -Id $probePid -ErrorAction SilentlyContinue) {
-                Stop-Process -Id $probePid -Force -ErrorAction SilentlyContinue
-                Start-Sleep -Milliseconds 500
+            $deadline = [DateTime]::UtcNow.AddSeconds($probeTimeoutSeconds)
+            $timedOut = $false
+            $sawRejection = $false
+            while ($true) {
+                $errNow = Read-TextShared $probeErr
+                if ($errNow -match $badPattern) { $sawRejection = $true; break }
+                $outNow = Read-TextShared $probeOut
+                if ($outNow -match '"id"\s*:\s*1\s*,\s*"result"\s*:') { break }
+                if ($probe.HasExited) { break }
+                if ([DateTime]::UtcNow -ge $deadline) { $timedOut = $true; break }
+                Start-Sleep -Milliseconds 200
             }
-            $probeText = ''
-            if (Test-Path -LiteralPath $probeErr) { $probeText = Get-Content -LiteralPath $probeErr -Raw }
-            $bad = @($probeText -split "`n" | Where-Object { $_ -match 'Invalid configuration|expected struct AgentRoleToml|must be 1 when|must be at least 2|cannot be enabled with' })
-            if ($bad.Count -gt 0) {
+            $probeText = Read-TextShared $probeErr
+            $probeOutText = Read-TextShared $probeOut
+            $bad = @($probeText -split "`n" | Where-Object { $_ -match $badPattern })
+            $positive = $probeOutText -match '"id"\s*:\s*1\s*,\s*"result"\s*:'
+            if ($bad.Count -gt 0 -or $sawRejection) {
                 Row 'FAIL' 'staged binary accepts this config' ("config rejected:`n" + ($bad -join "`n") + "`n       fix the config and re-stage; a rejected config runs native defaults and the run proves nothing")
+            } elseif (-not $positive) {
+                $why = if ($timedOut) { "timed out after $probeTimeoutSeconds s" } elseif ($probe.HasExited) { "process exited rc=$($probe.ExitCode)" } else { 'neither signal nor exit observed' }
+                Row 'FAIL' 'staged binary accepts this config' ("no positive signal from the app-server ($why): no initialize result on stdout; stderr had {0} chars. Silence is not proof the config parsed - inspect {1}" -f $probeText.Length, $probeErr)
             } else {
-                Row 'PASS' 'staged binary accepts this config' ("no 'Invalid configuration' / 'expected struct AgentRoleToml' line in stderr ({0} chars captured); the only output was the fork's own deprecation notice`n       (full capture: {1})" -f $probeText.Length, $probeErr)
+                $homeReported = ''
+                try {
+                    $pj = ($probeOutText -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1) | ConvertFrom-Json
+                    if ($pj.result -and $pj.result.codexHome) { $homeReported = [string]$pj.result.codexHome }
+                } catch { }
+                Row 'PASS' 'staged binary accepts this config' ("app-server answered initialize (id 1, result) with no 'Invalid configuration' / 'expected struct AgentRoleToml' line in stderr ({0} chars captured); reported codexHome: {1}`n       (full capture: {2}; stdout: {3})" -f $probeText.Length, $(if ($homeReported) { $homeReported } else { '(absent)' }), $probeErr, $probeOut)
             }
         } catch {
             Row 'FAIL' 'staged binary accepts this config' "probe failed: $($_.Exception.Message)"
         } finally {
             if ($probePid -and (Get-Process -Id $probePid -ErrorAction SilentlyContinue)) {
                 Stop-Process -Id $probePid -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Milliseconds 200
             }
             if ($prevHome) { $env:CODEX_HOME = $prevHome } else { Remove-Item Env:\CODEX_HOME -ErrorAction SilentlyContinue }
         }
