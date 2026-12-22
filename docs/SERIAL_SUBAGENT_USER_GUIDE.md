@@ -38,14 +38,14 @@ the right column is how it was established.
 | Guarantee | Evidence |
 | --- | --- |
 | Every spawn call in the parent's response is **accepted**; none is rejected with a capacity error. | **[verified]** a 10-spawn test asserts zero `AgentLimitReached`: `serial_local_capacity_one_no_limit_error` (`codex-rs/core/tests/suite/serial_local_execution.rs`). |
-| The calls are **not launched eagerly**. Thread creation happens in the drain, one at a time. | **[verified]** the dispatch future is built but not called at the funnel (`core/src/stream_events_utils.rs:418-510`); `serial_local_zero_eager_launches` proves exactly one child thread is live. |
+| The calls are **not launched eagerly**. Thread creation happens in the drain, one at a time. | **[verified]** the dispatch future is built but not called at the funnel (`core/src/stream_events_utils.rs:418-512`); `serial_local_zero_eager_launches` proves exactly one child thread is live. |
 | Children run **in source order**, one whole task each: launch → join → release. | **[verified]** `drain_serial_batch` (`core/src/session/turn.rs:3495+`); `serial_local_drain_joins_and_releases_every_worker`. |
 | A tool call that runs **between** two spawns sees the first child's finished work. | **[verified]** `serial_local_command_between_spawns_sees_first_worker` (a real file write read by a real command). Under `native` this does not happen — see `SERIAL_SUBAGENT_TRACE.md` §2. |
 | The parent **cannot start another model request, drain its mailbox, or finish the turn** until the batch is settled, and it is then resumed with one bounded output per call. | **[verified]** the parent barrier (`SERIAL_SUBAGENT_GATES.md` G7); `record_step_items` per entry at `turn.rs:3666`. |
-| The inference service sees **at most one active generation per resolved endpoint, process-wide**. | **[verified]** one cancellation-aware semaphore per service origin (`core/src/serial_generation.rs:106`, `service_key` `:454`), acquired inside the retried body at both wire sites (`client.rs:2526-2534` HTTP, `:2968-2984` websocket) and released only at stream end; native mode consults no gate at all (`client.rs:830`). This is per **process**. |
+| The inference service sees **at most one active generation per resolved endpoint, process-wide**. | **[verified]** one cancellation-aware semaphore per resolved service (`core/src/serial_generation.rs:106`, `service_key` `:454-499`: parsed endpoints key by scheme/host/port origin, while no-host and unparsable endpoints keep their secret-stripped path), acquired inside the retried body at both wire sites (`core/src/client.rs:2522-2535` HTTP, `:2963-2985` websocket) and owned by the transport mapper task, so it is released when the mapper task ends (`:3530-3533`); native mode consults no gate at all (`client.rs:830`). This is per **process**. |
 | Spawned agents get the **same tools and permissions** as in native mode. | **[verified]** `serial_local_grants_no_extra_tools_or_permissions` compares advertised `tools[]` and the effective permission profile. |
 | Guardian approval review is pinned to the same local service, and **refuses to run somewhere else** rather than drifting. | **[verified]** `core/src/guardian/serial_route.rs:155`, enforced per request at `guardian/review.rs:189-201`; a refusal fails closed into `ReviewDecision::denied`. |
-| The mode **survives resuming a session**, including after a VS Code restart. | **[verified]** the mode is re-read from `config.toml` at resume time (`app-server/src/config_manager.rs:770` → `start_thread` with `InitialHistory::Resumed` at `thread_processor.rs:4637`); `serial_local_v1_resume_from_home_config_keeps_the_mode`, plus a wire run where four spawn-batch turns stayed drained at peak generation 1 across `thread/start`, same-process `thread/resume`, and a resume in a **new** `app-server` process — the matched `native` control gave peak 4. Consequence: keep the `[agents]` block in `config.toml` as long as old sessions may be resumed; removing it flips a *cold* resume back to native silently. |
+| The mode **survives resuming a session**, including after a VS Code restart. | **[verified]** the mode is re-read from `config.toml` at resume time (`app-server/src/config_manager.rs:770` → `start_thread` with `InitialHistory::Resumed` at `app-server/src/request_processors/thread_processor.rs:4637-4666, :4699-4701`); `serial_local_v1_resume_from_home_config_keeps_the_mode`, plus a wire run where four spawn-batch turns stayed drained at peak generation 1 across `thread/start`, same-process `thread/resume`, and a resume in a **new** `app-server` process — the matched `native` control gave peak 4. Consequence: keep the `[agents]` block in `config.toml` as long as old sessions may be resumed; removing it flips a *cold* resume back to native silently. |
 
 What it does **not** guarantee — do not assume these:
 
@@ -61,8 +61,8 @@ What it does **not** guarantee — do not assume these:
   you — `generation_gate_stats()` only counts this process — so this is a rule to
   follow, not a condition to detect.
 - **Not a queue cap.** `agents.max_concurrent_threads_per_session = 1` does not
-  bound how many spawn calls can be queued; the mode rejects the key at any
-  value above 1 precisely so nobody reads it as a queue size (§5).
+  bound how many spawn calls can be queued; the mode rejects the key at every
+  explicit value except 1 (0 via the global check, above 1 here) precisely so nobody reads it as a queue size (§5).
 - **Not verified against a real local model.** Every scheduling test uses a mock
   endpoint (decided 2026-12-17 in `SERIAL_SUBAGENT_GATES.md`).
 - **Not Linux-tested.** Gate G18 records suites that do not even compile on
@@ -151,14 +151,19 @@ model selects a subagent version, unless `[features].multi_agent_v2` is enabled.
 — no `Invalid configuration` line and no `expected struct AgentRoleToml` line, so
 the key parsed. That deprecation ERROR is the kit's `multi_agent = true` line being
 acknowledged; it is not a config failure, and `verify_backend.ps1` deliberately
-does not treat it as one. `tools\serial_local_dev\panel_start.ps1` now runs this
-check for you on every start and FAILs if the line ever appears.
+does not treat it as one. `tools\serial_local_dev\panel_start.ps1` runs a config-load
+probe on every start (unless `-SkipConfigProbe`): it feeds a JSON-RPC `initialize`
+request to the staged exe with the extension's argv, waits up to 20s for an
+`"id":1,"result"` answer on stdout while polling stderr, and FAILs either on a
+config-error match (`Invalid configuration`, `expected struct AgentRoleToml`, or one
+of the validator rejection patterns) or on silence or timeout — silence alone no
+longer proves anything; the `[features].multi_agent` deprecation notice is not
+matched.
 
-The base config field itself is **[verified]** in source:
-`Config` field `Config::subagent_execution_mode`
-(`codex-rs/config/src/config_toml.rs:831`, enum `:848`), resolved to
-`Config` (`codex-rs/core/src/config/mod.rs:1048`, `:4553-4565`), and the
-generated schema lists exactly two values (`codex-rs/core/config.schema.json` →
+The config field itself is **[verified]** in source:
+`AgentsToml::subagent_execution_mode` (`codex-rs/config/src/config_toml.rs:831`, enum `:846-855`), resolved into
+`Config::subagent_execution_mode` (`codex-rs/core/src/config/mod.rs:1048`, mode resolution `:4499-4503`, serial validation called at `:4558-4565`), and the
+generated schema lists exactly two values (`codex-rs/core/config.schema.json:5578-5595` →
 `SubagentExecutionMode`).
 
 ---
@@ -167,7 +172,7 @@ generated schema lists exactly two values (`codex-rs/core/config.schema.json` �
 
 The extension reads one setting, `chatgpt.cliExecutable`. I read the declaration
 out of the installed extension on this machine
-(`%USERPROFILE%\.vscode\extensions\openai.chatgpt-26.1215.40051-win32-x64\package.json`)
+(`%USERPROFILE%\.vscode\extensions\openai.chatgpt-26.1215.41732-win32-x64\package.json`)
 — **[verified]**:
 
 ```json
@@ -240,10 +245,10 @@ user-data dir still loads the installed extension.)
 always launches the override with `-c features.code_mode_host=true -c
 features.windows_sandbox_service=true app-server --analytics-default-enabled`
 (**[verified]** — I read that argv out of the installed bundle
-`out/extension.js` of 26.1215.40051: the strings
+`out/extension.js` of 26.1215.41732: the strings
 `features.windows_sandbox_service=true","app-server","--analytics-default-enabled"`
 are there), and the fork **refuses to search `PATH`** for the sandbox helpers a
-packaged build would carry (`codex-rs/windows-sandbox-rs/src/helper_materialization.rs:52` — "Missing packaged helpers must fail rather than search PATH or create a copy" — with the lookup at `:156-167`).
+packaged build would carry (`codex-rs/windows-sandbox-rs/src/helper_materialization.rs:52` — "Missing packaged helpers must fail rather than search PATH or create a copy" — with the sibling lookup at `:156-164` and the bundled search at `:166-189`).
 That is why the staging script exists: it produces
 
 ```text
@@ -268,7 +273,7 @@ There is no VS Code setting for the Codex home. The bundle resolves it as
 `process.env.CODEX_HOME ?? os.homedir()/.codex` (**[verified]** — the string
 `CODEX_HOME could not be resolved")}return process.env.CODEX_HOME??…` is in
 `out/extension.js`), and the Rust side honours the same variable
-(`codex-rs/utils/home-dir/src/lib.rs:14-22`: if `CODEX_HOME` is set it **must
+(`codex-rs/utils/home-dir/src/lib.rs:14-48`: if `CODEX_HOME` is set it **must
 exist and be a directory**, and the value is canonicalized; a path that is not a
 directory is a hard startup error). So `CODEX_HOME` has to be set in the shell
 that starts Code, before `code` is launched. **[UNVERIFIED: that it reaches the
@@ -293,8 +298,8 @@ That is the whole change. It is per-Codex-home, so a disposable
 in your config moves.
 
 Rules the resolver applies (**[verified]** in
-`codex-rs/core/src/config/mod.rs:4553-4565` and the validators at
-`:3532-3620`, and covered by the `serial_local_*` tests in
+`codex-rs/core/src/config/mod.rs:4499-4503` (`:1048` for the field), `:4543-4565` limit checks and serial validation, and the validators at
+`:3532-3617`, covered by the `serial_local_*` tests in
 `codex-rs/core/src/config/agent_config_tests.rs`):
 
 | You write | Result |
@@ -304,8 +309,10 @@ Rules the resolver applies (**[verified]** in
 | … plus `max_concurrent_threads_per_session = 1` | accepted, and it means **one worker** on both runtimes. |
 | … plus `max_concurrent_threads_per_session = 2` or more | **rejected** (§5.1). The legacy alias `max_threads = 4` is rejected too, and the error names the modern key. |
 | … plus `features.multi_agent_v2.max_concurrent_threads_per_session = 1` | **rejected** (§5.2). |
-| … plus `features.multi_agent_v2.max_concurrent_threads_per_session = 2` | accepted (2 root-inclusive = 1 worker). |
+| … plus `features.multi_agent_v2.max_concurrent_threads_per_session = 2` (or any explicit value, including 1) | **rejected** (§5.2): under `serial_local` the V2 key accepts only absent; every explicit value is refused. |
 | `subagent_execution_mode = "serial"` (or any other spelling) | rejected as a parse error (§5.4). |
+
+Under `serial_local`, the two explicit-limit keys therefore differ: `agents.max_concurrent_threads_per_session` accepts only `{absent, 1}` (`0` and values above `1` are rejected), while `features.multi_agent_v2.max_concurrent_threads_per_session` accepts only absent — every explicit value, including `1`, is refused.
 
 Which runtime you land on is a separate question and it is not the flag alone:
 `models-manager/models.json` pins `multi_agent_version` per model slug, and that
@@ -361,40 +368,49 @@ agents.max_concurrent_threads_per_session does not cap the queue of pending
 subagent requests
 ```
 
-★ `must be 1`, ★ `one subagent worker`, ★ `does not cap the queue`. The check
-runs at `config/mod.rs:4559`; the message is built in
-`validate_serial_local_thread_limit` (`:3604-3620`).
-Fix: write `= 1`, or delete the key. The same error fires for the legacy alias
-`agents.max_threads = 4`, and it names `agents.max_concurrent_threads_per_session`
-(**[verified]** — test `serial_local_mode_rejects_legacy_thread_limit_above_one`).
+★ `must be 1`, ★ `one subagent worker`, ★ `does not cap the queue` — asserted by
+`serial_local_mode_rejects_agents_thread_limit_above_one`
+(`codex-rs/core/src/config/agent_config_tests.rs:828-860`). The check runs at
+`config/mod.rs:4559`; the message is built in `validate_serial_local_thread_limit`
+(`:3602-3617`). Under `serial_local` the `agents.*` key accepts only absent or `1`:
+`0` is refused earlier by the global check (`:4552-4557`, "must be at least 1"), `1`
+is accepted (`serial_local_mode_accepts_thread_limit_of_one`, `:955-989`) and `> 1`
+by this message. Fix: write `= 1`, or delete the key. The same error fires for the
+legacy alias `agents.max_threads = 4`, and it names
+`agents.max_concurrent_threads_per_session` (**[verified]** — test
+`serial_local_mode_rejects_legacy_thread_limit_above_one`, `:933-952`, asserts only
+the modern key name).
 
-### 5.2 `features.multi_agent_v2.max_concurrent_threads_per_session <= 1` — the trap
+### 5.2 `features.multi_agent_v2.max_concurrent_threads_per_session` — every explicit value is refused
 
-This one is the trap. The V2 key is **root-inclusive**: the number counts the
+This key is the trap. The V2 key is **root-inclusive**: the number counts the
 parent turn too, so `1` leaves **zero** worker slots and the first spawn fails.
-Native mode accepts the spelling and hands you a session where no agent can ever
-start. `serial_local` rejects it instead:
+Native mode accepts `1` and hands you a session where no agent can ever start.
+`serial_local` refuses it. The final rule, committed in `9e277765a5` by the
+second review round (the 2026-12-19 binary observed below predates it), accepts
+this key only when it is absent: every explicit value — `0`, `1`, `2`, `3` — is
+rejected with the same message naming the supported spelling:
 
 ```
-features.multi_agent_v2.max_concurrent_threads_per_session must be at least 2
-when agents.subagent_execution_mode is "serial_local":
-features.multi_agent_v2.max_concurrent_threads_per_session is root-inclusive, so
-1 leaves 0 for subagent workers once the root turn is counted and the first
-spawn fails. Set agents.max_concurrent_threads_per_session = 1 instead; that key
-is resolved root-inclusive too, so 1 means one worker.
+features.multi_agent_v2.max_concurrent_threads_per_session = 1 cannot be used when agents.subagent_execution_mode is "serial_local": this key is root-inclusive, so the root turn consumes one slot, and serial local mode keeps exactly one subagent worker running at a time. Remove this setting and use agents.max_concurrent_threads_per_session = 1 instead; that key is resolved root-inclusive too, so 1 means one worker.
 ```
 
-★ `root-inclusive`, ★ `agents.max_concurrent_threads_per_session = 1`. Raised in
-`validate_serial_local_thread_limits` (`config/mod.rs:3542`, message at `:3556`).
-**[verified]** the arithmetic is real, not a message: the test
-`serial_local_mode_rejects_multi_agent_v2_thread_limit_of_one` also loads the
-same TOML in **native** mode and asserts
-`effective_agent_max_threads(V2) == Some(0)`.
+★ `cannot be used`, ★ `root-inclusive`, ★ `agents.max_concurrent_threads_per_session = 1`.
+Raised in `validate_serial_local_thread_limits` (`config/mod.rs:3544-3567`,
+message template `:3556-3562`). **[verified in source and by tests, UNVERIFIED at
+runtime]** `serial_local_mode_rejects_every_explicit_multi_agent_v2_thread_limit`
+(`core/src/config/agent_config_tests.rs:901-930`) loops `[0, 1, 2, 3]` and asserts the
+exact formatted string for each; `serial_local_mode_rejects_multi_agent_v2_thread_limit_of_one`
+(`:992-1038`) checks the substrings for `1`, then loads a native-mode copy (no `[agents]`
+block) and asserts `effective_agent_max_threads(V2) == Some(0)`. The final text is
+quoted from `9e277765a5` and has never been emitted by a binary built with
+it; §5.5's 2026-12-19 observation was the earlier validator and is superseded.
 
 The asymmetry to keep straight: `agents.max_concurrent_threads_per_session = 1`
 → internally `1 + 1`, then `-1` for the root → **1 worker** (both runtimes).
 `features.multi_agent_v2.max_concurrent_threads_per_session = 1` → stays 1 →
-**0 workers**. Prefer the `agents.*` spelling.
+**0 workers** in native mode; under `serial_local`, do not write that key at all.
+Prefer the `agents.*` spelling.
 
 ### 5.3 Guardian V2 / V3 sampler features
 
@@ -407,7 +423,7 @@ Guardian review (features.guardian_approval) stays available in serial local
 mode.
 ```
 
-Raised at `config/mod.rs:3580-3602` for `Feature::GuardianV2` (key
+Raised at `config/mod.rs:3578-3600` for `Feature::GuardianV2` (key
 `guardianv2`), `GuardianV3` (key `guardianv3`) and `GuardianV3Shadow` (key
 `guardianv3.shadow_enabled`). Reason: those samplers talk to the provider
 through their own `codex_api::ResponsesClient`
@@ -428,7 +444,7 @@ sites (**[verified]** test
 (**[verified]** `config/src/config_toml.rs:848`; the generated schema
 `core/config.schema.json` lists `native` | `serial_local`). Any other value is a
 deserialization error, and — because `AgentsToml` ends with a *flattened*
-`roles: BTreeMap<String, AgentRoleToml>` (`config_toml.rs:840-841`) — anything
+`roles: BTreeMap<String, AgentRoleToml>` (`config_toml.rs:842-843`) — anything
 unrecognised under `[agents]` is parsed as a role table. So the failure text you
 actually get looks like the §2 one:
 
@@ -445,8 +461,8 @@ with the key** and the config fails. Rename the role.
 
 ### 5.5 One caveat on all three messages above
 
-**[observed 2026-12-19, from the rebuilt binary described in §2]** §5.1 and §5.2
-are now runtime-confirmed, in both shapes. Fatal form (add `--strict-config`, which
+**[observed 2026-12-19, from the rebuilt binary described in §2, at HEAD `443e807d53`]**
+§5.1 is runtime-confirmed in both shapes. Fatal form (add `--strict-config`, which
 the extension never passes):
 
 ```
@@ -469,11 +485,29 @@ agents.max_concurrent_threads_per_session does not cap the queue of pending
 subagent requests
 ```
 
-The §5.2 message came out character-for-character as quoted above. **[UNVERIFIED:
+The same 2026-12-19 run also emitted a §5.2 rejection character-for-character, but
+from the **pre-final validator then in the source** (the rebuilt binary came
+from ancestor `443e807d53`, before the final validator was committed in
+`9e277765a5`):
+
+```
+features.multi_agent_v2.max_concurrent_threads_per_session must be at least 2
+when agents.subagent_execution_mode is "serial_local":
+features.multi_agent_v2.max_concurrent_threads_per_session is root-inclusive, so
+1 leaves 0 for subagent workers once the root turn is counted and the first
+spawn fails. Set agents.max_concurrent_threads_per_session = 1 instead; that key
+is resolved root-inclusive too, so 1 means one worker.
+```
+
+That historical observation belongs to the superseded validator and is **not**
+evidence for §5.2's final text quoted above (`cannot be used` for every explicit
+value), which is committed in `9e277765a5` and has never been emitted by a
+binary built with it; the exact-string test is its evidence. **[UNVERIFIED:
 §5.3, the Guardian sampler rejection, has still never been emitted by a running
 binary** — it needs `features.guardianv2 = true`, which defaults off and which
-nothing in this kit turns on.]** So §5.1–§5.2 are source-true *and*
-runtime-confirmed; §5.3 is source-true only.
+nothing in this kit turns on.]** So §5.1 is source-true *and* runtime-confirmed;
+§5.2 is source-true for the final committed form with its runtime observation
+superseded by the amendment; §5.3 is source-true only.
 
 ---
 
@@ -495,7 +529,7 @@ agents, one per question, and don't wait between them"), then watch:
    call returns as soon as the child thread exists.
 4. A subagent-completed activity item still fires per worker (**[verified]**
    `agent/control/completion.rs:77-93`; only the parent-mailbox *copy* of the
-   result is suppressed for serial workers, at `:99-105`), and the parent's next
+   result is suppressed for serial workers, at `:97-107`), and the parent's next
    message comes **after** the last child settles, with every outcome in
    context.
 5. If you press Stop while child #2 is running: child #2 is cancelled, the calls
@@ -515,7 +549,7 @@ Also expect the model to be *told* about the mode: under `serial_local` the
 response start one at a time, in the order you emit them, and each call returns
 only after its sub-agent settles … `wait_agent` is only useful for a sub-agent
 spawned in an earlier response") and its output schema gains the join fields
-(**[verified]** `multi_agents_spec.rs:26-32,119-121`; the `native` description is
+(**[verified]** `core/src/tools/handlers/multi_agents_spec.rs:26-32, 119-121`; the `native` description is
 byte-identical to before). Not visible in the panel; relevant if you are
 debugging why the model does or does not call `wait_agent`.
 
@@ -530,7 +564,10 @@ and a `{"phase":"stream_end", …}` row when that stream closes, with `ts`
 `events_sent`, `duration_ms`, plus the body summary (`model`,
 `input_item_count`, `tool_names`, `prior_function_calls`). It holds each stream
 open for `--hold-seconds` so two overlapping generations show up as an *interval
-overlap*, not just two rows.
+overlap*, not just two rows. The log is truncated when the mock starts (since
+`b524200427`), so one file is one mock run, and `verify_backend.ps1` additionally
+bounds its sweep at the staging timestamp; only `POST …/responses` rows enter the
+peak sweep.
 
 `config.toml` in the kit sets `request_max_retries = 0` and
 `stream_max_retries = 0` for the mock provider, so **one row pair really is one
@@ -540,7 +577,7 @@ Run the mock and read the log:
 
 ```powershell
 cd n:\Code\CODEX-SERIAL\tools\serial_local_dev
-python mock_responses_server.py --self-test        # optional 10s self-check of the mock
+python mock_responses_server.py --self-test        # optional ~2s self-check of the mock
 python -u mock_responses_server.py --port 55599 --log logs\mock.jsonl `
        --mode auto --tools-on-request 1 --tool-calls 3 --multi-agent v1 --hold-seconds 2
 ```
@@ -559,19 +596,33 @@ Probe after, or start the mock with `--tools-on-request 2`
 never a `stream_end`, so any hand-computed peak must filter to `method=="POST"` —
 `verify_backend.ps1` does.
 
-The row you care about:
+The row you care about under the command above (`-RequirePanel`) is a PASS/FAIL
+check, not a printed number:
 
 ```
-[INFO] peak concurrent inference streams
-      2 computed from request/stream_end intervals; mock self-reported peak 2.
-      One request per generation is guaranteed by request_max_retries=0 /
-      stream_max_retries=0 in config.toml
+[PASS] peak concurrent inference streams <= 1
+      peak 1 over panel /v1/responses requests only (probe rows excluded); 0 request(s)
+      had no stream_end and were counted to the last observed ts <ts>; mock self-reported
+      peak 1; sweep bounded to rows with ts >= staging time <staging time>. One
+      /responses request = one generation (request_max_retries=0 / stream_max_retries=0
+      in config.toml). Threshold enforced: <= 1, because the one-window-per-endpoint gate
+      admits at most one generation at a time across the endpoint; peak > 1 is a FAIL row.
 ```
 
-**[observed]** — that row is real output from this machine. I started the mock
-and fired two deliberately overlapping `curl` requests, and the computed peak
-and the mock's own `peak_concurrent_requests` both reported **2**. So the
-instrument detects overlap; that is not a claim about Codex.
+The detail text is built from the run's numbers (`<ts>` is the latest timestamp in
+the log, `<staging time>` the UTC staging time); `peak > 1` prints `[FAIL]` on the
+same row and exits 1. Without `-RequirePanel`, `-Probe` prints an `[INFO]` row
+named `peak concurrent inference streams` with no verdict — the script's single
+sequential curl makes peak 1 by construction, which is not a claim about Codex
+scheduling.
+
+**[observed 2026-12-19, with the pre-review script]** — that older `[INFO]` row was
+real output from this machine. I started the mock and fired two deliberately
+overlapping `curl` requests, and the computed peak and the mock's own
+`peak_concurrent_requests` both reported **2**. So the instrument detects overlap;
+that is not a claim about Codex. The 2026-12-21 harness revision (`b524200427`)
+changed the row into the `-RequirePanel` PASS/FAIL form above and bounded the
+sweep at staging time; the two-curl observation predates it.
 
 - A `serial_local` run should report **peak 1 per app-server process**. Across
   processes it is higher, by exactly one per live process (§1).
@@ -580,7 +631,11 @@ instrument detects overlap; that is not a claim about Codex.
   **1 process → peak 1; 2 processes → peak 2; 3 processes → peak 3**, and every
   individual process stayed at 1, including a process running a 3-call spawn
   batch (5 generations, one at a time). With the mode left at default the same
-  two-process topology reached peak 5, 4 of them from one process.
+  two-process topology reached peak 5, 4 of them from one process. The 2026-12-21
+  harness revision (`b524200427`) also refuses vacuous results: it counts only
+  `/responses` POSTs, counts an unclosed stream to the last observed timestamp, and
+  exits 2 (not 0) on zero `/responses` generations, too few process markers, or an
+  unclosed stream.
 - **[UNVERIFIED: the panel path.** No VS Code window was opened for any of the
   above, so a webview turn's number is still not recorded (gate G14), and no real
   local model has been involved.]**
@@ -608,16 +663,16 @@ human can read.
 | Panel works, but children run concurrently. | The binary predates the feature. Check for the `invalid type: string "serial_local", expected struct AgentRoleToml` line in the extension host log and rebuild (§2). |
 | `Invalid configuration; using defaults.` | Your config was rejected and the session is running **native defaults** — every other setting in that file is dropped too, including the mode. The details carry the file, line and column. Fix the key, then reload the window. To make this fatal while testing by hand, add `--strict-config`. |
 | `… must be 1 when agents.subagent_execution_mode is "serial_local"` | §5.1. Set the limit to 1, or delete it. |
-| `… must be at least 2 … root-inclusive, so 1 leaves 0 …` | §5.2. Drop the `features.multi_agent_v2.max_concurrent_threads_per_session` key and use `agents.max_concurrent_threads_per_session = 1`. |
+| `… cannot be used when agents.subagent_execution_mode is "serial_local" … root-inclusive …` | §5.2. Remove the `features.multi_agent_v2.max_concurrent_threads_per_session` key entirely and use `agents.max_concurrent_threads_per_session = 1`. |
 | `features.guardianv2 (or guardianv3, guardianv3.shadow_enabled) cannot be enabled …` | §5.3. Turn that sampler off, or use `native`. `features.guardian_approval` is fine. |
 | `invalid type: string "…", expected struct AgentRoleToml` on a key you believe is new | Your binary is older than the key, or you have a role table whose name collides with it. Rebuild, or rename the role (§5.4). |
-| `CODEX_HOME points to "…", but that path does not exist` / `… is not a directory` | `CODEX_HOME` must point at an existing **directory**; it is canonicalized (`utils/home-dir/src/lib.rs:14-40`). A stale `CODEX_HOME` inherited from another shell is the usual cause. |
+| `CODEX_HOME points to "…", but that path does not exist` / `… is not a directory` | `CODEX_HOME` must point at an existing **directory**; it is canonicalized (`utils/home-dir/src/lib.rs:14-48`). A stale `CODEX_HOME` inherited from another shell is the usual cause. |
 | Panel shows the stock CLI anyway | `chatgpt.cliExecutable` is application-scope, so it has to be in the instance's user settings file (§3). **[UNVERIFIED: the kit's claim that the extension host re-reads it only on window reload** — reload the window and re-check with `verify_backend.ps1`, whose process rows print each `codex.exe` image path.]** |
-| `helper not found next to current executable or under codex-resources` | The staged package is missing a helper. Compare `staged\` against the layout in §3 / the kit README; that message is `helper_materialization.rs:157-167`. |
+| `helper not found next to current executable or under codex-resources` | The staged package is missing a helper. Compare `staged\` against the layout in §3 / the kit README; that message is `codex-rs/windows-sandbox-rs/src/helper_materialization.rs:156-164`. |
 | Nothing appears in `logs\mock.jsonl` | The app-server is reading a different `CODEX_HOME` or a different port. Open `%CODEX_HOME%\config.toml`, confirm `base_url = "http://127.0.0.1:55599/v1"`, and confirm the `CODEX_HOME=` line the launcher printed. |
-| Login prompt / 401 | The kit's provider sets `requires_openai_auth = false` so no `auth.json` is needed (**[verified]** in source: `app-server/src/request_processors/account_processor.rs:1150-1163`); if the webview still demands a sign-in, sign in once inside the disposable window. Do not automate credentials. |
-| A spawn call's output says `worker capacity was not released: …; the batch stopped before the next call` | The drain could not free the worker's slot inside its bounded window, so it stopped the batch rather than hand the next spawn a mystery capacity error (**[verified]** `turn.rs:3640-3648`). Start a new turn; if it recurs, that is a leak worth reporting with the call id. |
-| A call's output mentions uncertain worker state, and later calls in the same response are answered without launching | The join lost the child's state (`JoinOutcome::Uncertain`), so the batch deliberately stopped and started no further generation (**[verified]** `turn.rs:3620-3631`, semantics in `SERIAL_SUBAGENT_GATES.md` "Join semantics"). |
+| Login prompt / 401 | The kit's provider sets `requires_openai_auth = false` so no `auth.json` is needed (**[verified]** in source: `app-server/src/request_processors/account_processor.rs:1151-1162`); if the webview still demands a sign-in, sign in once inside the disposable window. Do not automate credentials. |
+| A spawn call's output says `worker capacity was not released: …; the batch stopped before the next call` | The drain could not free the worker's slot inside its bounded window, so it stopped the batch rather than hand the next spawn a mystery capacity error (**[verified]** `turn.rs:3639-3648`). Start a new turn; if it recurs, that is a leak worth reporting with the call id. |
+| A call's output mentions uncertain worker state, and later calls in the same response are answered without launching | The join lost the child's state (`JoinOutcome::Uncertain`), so the batch deliberately stopped and started no further generation (**[verified]** `turn.rs:3619-3630`, semantics in `SERIAL_SUBAGENT_GATES.md` "Join semantics"). |
 
 ---
 
@@ -632,11 +687,19 @@ read the concurrency number, teardown — is
 `docs/SERIAL_SUBAGENT_PANEL_RUN.md`, and `tools\serial_local_dev\panel_start.ps1`
 is the one-command start (mock + disposable window) after it has refused to launch
 if the binary predates the feature or the config would be rejected. As of
-2026-12-19 the *binary and config* preconditions for items 1-5 are met and
+2026-12-19 the *binary and config* preconditions for items 1-5 were met and
 pre-verified in the terminal (rebuilt `codex.exe`, the `[agents]` key parses with
-no config-error line, both §5.1/§5.2 rejections observed, `verify_backend.ps1
--Probe` clean with peak 1 from a single probe request). What is *not* done is any
-of the list below: no VS Code window has been opened against this fork.
+no config-error line, §5.1 observed and §5.2 observed in its pre-final wording —
+the final §5.2 text is committed in `9e277765a5` and remains source-only,
+§5.5; `verify_backend.ps1 -Probe` clean, with the old `[INFO]` peak row showing 1
+from a single probe request). That evidence predates the 2026-12-21 commits
+(`9e277765a5` core fixes, `b524200427` harness hardening): the staged binary now
+predates the last `codex-rs` commit, so `panel_start.ps1 -PreflightOnly` at HEAD
+first FAILs its currency row until the binary is rebuilt (§2) and the package
+re-staged; and under the hardened `verify_backend.ps1 -RequirePanel` the probe
+row is excluded from the panel claim (`probe requests excluded`), so the panel
+turn has to happen first. What is *not* done is any of the list below: no VS Code
+window has been opened against this fork.
 
 1. Did `chatgpt.cliExecutable` in `<user-data-dir>\settings.json` actually take
    effect — does the panel's app-server process image path point at
@@ -648,8 +711,8 @@ of the list below: no VS Code window has been opened against this fork.
 4. With a mock that scripts 3 `spawn_agent` calls in one response: does the panel
    show exactly one child running at a time, in source order, and a single
    parent reply carrying all three outcomes?
-5. Does `verify_backend.ps1 -RequirePanel` report **peak concurrent inference
-   streams = 1** for that run?
+5. Does `verify_backend.ps1 -RequirePanel` report a PASS on its
+   `peak concurrent inference streams <= 1` row for that run?
 6. Does an approval prompt appear and does Allow run the command in
    `scratch-workspace` (this is what exercises the borrowed helpers — watch
    `codex-home\.sandbox-bin\codex-command-runner-*.exe` appear)?

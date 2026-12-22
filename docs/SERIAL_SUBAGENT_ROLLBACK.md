@@ -48,10 +48,13 @@ cd n:\Code\CODEX-SERIAL\tools\serial_local_dev
 .\cleanup.ps1 -KeepArtifacts -DryRun      # prints, touches nothing
 ```
 
-`cleanup.ps1` stops only (a) a `python`/`py` process whose command line mentions
-both `mock_responses_server.py` **and** this tool directory, and (b) a
-`codex.exe` whose image path is exactly `state.stagedExe`. It does not kill
-"all codex processes".
+`cleanup.ps1` stops only (a) a `python`/`py` process whose command line contains
+the exact path of this kit's `mock_responses_server.py` (tool directory and file
+name together), and (b) a `codex.exe` whose image path equals the recorded
+`state.stagedExe`, and only after verifying that the exe resolves strictly inside
+the staged package directory and that package strictly inside the tool root
+(otherwise it prints `! staged exe: REFUSING to trust …` and stops no `codex.exe`).
+It does not kill "all codex processes".
 
 Check for yourself that your real extension processes are untouched — this
 lists every running `codex.exe` and its image path:
@@ -76,8 +79,12 @@ matters is the **user settings file of the instance you used**.
 
 ### If you used the kit (disposable `--user-data-dir`)
 
-`cleanup.ps1` restores the key it recorded, then deletes its own backup. To do
-it by hand instead, either delete the `"chatgpt.cliExecutable"` line from
+`cleanup.ps1` restores `chatgpt.cliExecutable` (and `chatgpt.openOnStartup`) from
+the values it recorded, then deletes its own backup — but only after the restore
+succeeded, and only the expected `<settings.json>.serial-bak`. The edit is guarded
+to the expected settings file (the disposable `<user-data-dir>\settings.json`, or
+the recorded `-LiveSettingsFile`), and on a failed restore the backup stays on disk.
+To do it by hand instead, either delete the `"chatgpt.cliExecutable"` line from
 `tools\serial_local_dev\vscode-user\settings.json`, or restore the backup:
 
 ```powershell
@@ -94,7 +101,10 @@ Select-String -Path "$dir\settings.json" -Pattern 'cliExecutable'
 **[observed]** the scripted path: cleanup printed
 `removed chatgpt.cliExecutable from ...\vscode-user\settings.json (it was unset before)`
 and the key is gone. **[observed]** the file it removed the key from is exactly
-the one `set_cli_setting.ps1` wrote earlier in the same session.
+the one `set_cli_setting.ps1` wrote earlier in the same session. That 2026-12-18
+transcript predates the `b524200427` hardening; the current script also
+restores/removes `chatgpt.openOnStartup` from the recorded previous value and
+prints a line for it.
 
 ### If you ever pointed it at your real VS Code (`-LiveSettingsFile`)
 
@@ -134,16 +144,21 @@ Select-String -Path "$env:USERPROFILE\.codex\config.toml" -Pattern 'subagent_exe
 2026-12-18 23:01:39Z`, older than the staging run), i.e. the real Codex home was
 never written to by the spike.
 
-Two guards to know about, both in `cleanup.ps1`:
+Guards to know about, in `cleanup.ps1` and `stage_package.ps1`:
 
-- It only deletes the home if **staging created it** (`homeDirCreated`);
+- Every delete goes through `Remove-InsideToolRoot`, which refuses the tool root
+  itself, any path outside it, or a file-vs-directory type mismatch; the settings
+  restore is guarded to the expected settings file; and the staged exe is trusted
+  only when it resolves strictly inside the package directory under the tool root.
+- `cleanup.ps1` only deletes the home if **staging created it** (`homeDirCreated`);
   otherwise it prints `… existed before staging; left in place - inspect then
   delete by hand` and keeps it. **[UNVERIFIED: that branch — staging here always
   created the directory.]**
 - `stage_package.ps1` backs up any pre-existing `config.toml` to
   `config.toml.bak` in that same directory before overwriting, so if you ever
   point `-HomeDir` at a home with real settings in it, the original is at
-  `codex-home\config.toml.bak`. **[UNVERIFIED: never exercised here.]**
+  `codex-home\config.toml.bak`; a later re-stage keeps an existing backup rather
+  than overwriting it. **[UNVERIFIED: never exercised here.]**
 
 ### If you added the key to your real `%USERPROFILE%\.codex\config.toml`
 
@@ -246,9 +261,16 @@ What I ran and what it printed (**[observed]**, 2026-12-18):
 done. Live install untouched: nothing under %USERPROFILE%\.vscode\extensions or %USERPROFILE%\.codex was modified.
 ```
 
+That 2026-12-18 transcript predates the 2026-12-21 harness hardening
+(`b524200427`): the current script also restores/removes `chatgpt.openOnStartup`
+from the recorded previous value, guards the settings edit to the expected
+settings file, keeps the backup on a failed restore, and only deletes
+`<settings.json>.serial-bak` once the restore succeeded.
+
 `cleanup.ps1` refuses any delete that resolves outside
-`tools\serial_local_dev\` (`Remove-InsideToolRoot`,
-`cleanup.ps1:35-47`), so a stray `-HomeDir` cannot be wiped by it.
+`tools\serial_local_dev\`, or the tool root itself, or a file-vs-directory type
+mismatch (`Remove-InsideToolRoot`, `cleanup.ps1:40-57`), so a stray `-HomeDir`
+cannot be wiped by it.
 **[UNVERIFIED: that refusal — every path in my run was inside the tool root, so
 the guard never fired.]**
 
@@ -292,8 +314,9 @@ Everything I did **not** run, and why it stays unverified:
   `rollout-*.jsonl` under the disposable home, the extension host's
   `Spawning codex app-server` log line, the loopback-socket check) were reported
   as `INFO`, not `PASS`, and remain **UNVERIFIED**.
-- **A panel run against the mock, so also `peak concurrent inference streams =
-  1`.** The `peak 2` I observed is my own two overlapping curl probes, which
+- **A panel run against the mock, so also a `[PASS] peak concurrent inference
+  streams <= 1` row under the hardened `verify_backend.ps1 -RequirePanel`.** The
+  `peak 2` I observed is my own two overlapping curl probes, which
   proves only that the instrument detects overlap. The one-generation property
   is verified in code and tests, never end-to-end from the panel.
 - **`set_cli_setting.ps1 -LiveSettingsFile`**, and therefore its restore path and
